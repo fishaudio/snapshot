@@ -136,8 +136,9 @@ commit-level history for each release is on its
   non-opt-in Pods) scopes forward-compat `LD_LIBRARY_PATH` to per-call
   `cuda-checkpoint-helper` probes for opted-in Pods without modifying the
   agent's global environment. CustomStorage manifests record verified driver
-  file paths and restore verifies them inside the destination container rootfs
-  via `openat2(RESOLVE_IN_ROOT)` before CRIU runs.
+  file paths and restore verifies them as regular files confined within the
+  destination container rootfs via
+  `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` before CRIU runs.
 - A restore that the compatibility checks refuse, or whose preflight fails,
   now ends its destination containers the way a failed restore does: the agent
   writes `restore-failed` and kills each one, so it starts without a restore at

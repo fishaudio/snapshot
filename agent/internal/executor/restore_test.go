@@ -2299,7 +2299,11 @@ func TestRestoreBoundFetchesMetadataAndStagesPublishedArtifact(t *testing.T) {
 }
 
 func TestVerifyCustomStorageRestoreDriverFiles(t *testing.T) {
-	targetRoot := t.TempDir()
+	parentDir := t.TempDir()
+	targetRoot := filepath.Join(parentDir, "rootfs")
+	if err := os.MkdirAll(targetRoot, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	const compatRel = "usr/local/cuda-13.4/compat/libcuda.so.615.05.01"
 	const compatAbs = "/" + compatRel
 
@@ -2383,17 +2387,55 @@ func TestVerifyCustomStorageRestoreDriverFiles(t *testing.T) {
 		t.Fatalf("absolute symlink inside targetRoot should pass, got: %v", err)
 	}
 
-	// Absolute symlink pointing to a file that exists only on the host (not
-	// inside targetRoot) must fail rather than escaping into the host root.
+	// Absolute symlink pointing to a path that exists only on the host (not
+	// inside targetRoot) is confined to targetRoot and therefore fails with
+	// ENOENT instead of reading the host file.
 	hostOnlyFile := filepath.Join(t.TempDir(), "host-only-libcuda.so.615.05.01")
 	if err := os.WriteFile(hostOnlyFile, []byte("host"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	absHostEscapeLink := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.20")
-	if err := os.Symlink(hostOnlyFile, absHostEscapeLink); err != nil {
+	absHostOnlyLink := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.20")
+	if err := os.Symlink(hostOnlyFile, absHostOnlyLink); err != nil {
 		t.Fatal(err)
 	}
-	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.20"}); err == nil {
-		t.Fatal("absolute symlink escaping to host-only file should fail")
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.20"}); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("absolute symlink confined to targetRoot should fail with ENOENT, got: %v", err)
+	}
+
+	// Relative symlink with excess ".." components is clamped at targetRoot
+	// (chroot-style RESOLVE_IN_ROOT semantics): it cannot read a sibling file
+	// outside targetRoot, and resolves relative to targetRoot when the target
+	// exists inside targetRoot.
+	outsideSibling := filepath.Join(parentDir, "outside-libcuda.so.615.05.01")
+	if err := os.WriteFile(outsideSibling, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dotDotOutsideLink := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.30")
+	if err := os.Symlink("../../../../../outside-libcuda.so.615.05.01", dotDotOutsideLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.30"}); !errors.Is(err, unix.ENOENT) {
+		t.Fatalf("parent-traversing symlink should be confined to targetRoot and fail with ENOENT, got: %v", err)
+	}
+
+	clampedInRootFile := filepath.Join(targetRoot, "clamped-libcuda.so.615.05.01")
+	if err := os.WriteFile(clampedInRootFile, []byte("inside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	dotDotClampedLink := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.31")
+	if err := os.Symlink("../../../../../../clamped-libcuda.so.615.05.01", dotDotClampedLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.31"}); err != nil {
+		t.Fatalf("parent-traversing symlink clamped to in-root target should pass, got: %v", err)
+	}
+
+	// Procfs magic links (/proc/self/exe and /proc/self/root/...) must fail
+	// with ELOOP because RESOLVE_NO_MAGICLINKS is enforced.
+	if err := verifyCustomStorageRestoreDriverFiles("/", []string{"/proc/self/exe"}); !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("magic link /proc/self/exe should fail with ELOOP, got: %v", err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles("/", []string{"/proc/self/root" + fullPath}); !errors.Is(err, unix.ELOOP) {
+		t.Fatalf("magic link /proc/self/root/... should fail with ELOOP, got: %v", err)
 	}
 }
