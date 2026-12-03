@@ -23,6 +23,12 @@ const CustomStorageMinDriverMajor = 615
 // user-mode driver of version CustomStorageMinDriverMajor or newer.
 var ErrCustomStorageDriverMismatch = errors.New("custom storage driver version mismatch")
 
+// ErrCustomStorageNoCUDAProcesses reports that a source container opted into
+// PageBroker GPU CustomStorage, but no CUDA processes were detected for it
+// (for example a CPU-only container or a forward-compat workload whose helper
+// probe lacked SNAPSHOT_CUSTOM_STORAGE_LIB_DIR).
+var ErrCustomStorageNoCUDAProcesses = errors.New("custom storage requested without detected CUDA processes")
+
 // VerifyCustomStorageDriver checks /proc/<pid>/maps for every CUDA host PID and
 // verifies that each process mapped at least one libcuda.so file whose driver
 // major version is at least CustomStorageMinDriverMajor. It returns the sorted
@@ -34,7 +40,7 @@ var ErrCustomStorageDriverMismatch = errors.New("custom storage driver version m
 func VerifyCustomStorageDriver(procRoot string, hostPIDs []int) ([]string, error) {
 	if len(hostPIDs) == 0 {
 		return nil, fmt.Errorf("%w: custom storage was requested, but no CUDA processes were detected in the container",
-			ErrCustomStorageDriverMismatch)
+			ErrCustomStorageNoCUDAProcesses)
 	}
 	verifiedPaths := map[string]struct{}{}
 	for _, pid := range hostPIDs {
@@ -68,10 +74,10 @@ func VerifyCustomStorageDriver(procRoot string, hostPIDs []int) ([]string, error
 }
 
 // FindIncompatibleCustomStorageDriver scans allPIDs for any process mapping an
-// incompatible libcuda.so (< CustomStorageMinDriverMajor or unversioned). Used
-// as a diagnostic fallback when FilterProcesses returns no PIDs for a container
-// that requested CustomStorage (for example if a forward-compat helper probe
-// rejected a host-UMD workload process).
+// incompatible libcuda.so (< CustomStorageMinDriverMajor or unversioned). Run
+// unconditionally before probing an opted-in container so a mixed host-UMD
+// process is rejected before helper probes or locking even if another process
+// in the same container mapped >= CustomStorageMinDriverMajor.
 func FindIncompatibleCustomStorageDriver(procRoot string, allPIDs []int) error {
 	for _, pid := range allPIDs {
 		if pid <= 0 {
@@ -94,6 +100,26 @@ func FindIncompatibleCustomStorageDriver(procRoot string, allPIDs []int) error {
 		}
 	}
 	return nil
+}
+
+// HasCompatibleCustomStorageDriver reports whether any process in allPIDs
+// mapped a versioned libcuda.so with driver major >= CustomStorageMinDriverMajor.
+func HasCompatibleCustomStorageDriver(procRoot string, allPIDs []int) bool {
+	for _, pid := range allPIDs {
+		if pid <= 0 {
+			continue
+		}
+		paths, err := mappedLibCUDAPaths(filepath.Join(procRoot, strconv.Itoa(pid), "maps"))
+		if err != nil || len(paths) == 0 {
+			continue
+		}
+		for _, path := range paths {
+			if major, ok := parseLibCUDAMajorVersion(filepath.Base(path)); ok && major >= CustomStorageMinDriverMajor {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func mappedLibCUDAPaths(mapsPath string) ([]string, error) {

@@ -47,8 +47,9 @@ const (
 
 var podResourcesSocketPath = "/var/lib/kubelet/pod-resources/kubelet.sock"
 
-// helperBinaryPath allows tests to substitute a fake cuda-checkpoint-helper binary.
-var helperBinaryPath = DefaultHelperBinaryPath
+// HelperBinaryPath is the host cuda-checkpoint-helper executable path.
+// Tests may override it to substitute a fake helper binary.
+var HelperBinaryPath = DefaultHelperBinaryPath
 
 var gpuUUIDPattern = regexp.MustCompile(`^GPU-[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
 
@@ -644,7 +645,7 @@ func FilterProcessesWithLibraryDir(ctx context.Context, allPIDs []int, libDir st
 		if pid <= 0 {
 			continue
 		}
-		cmd := exec.CommandContext(ctx, helperBinaryPath, "--get-restore-tid", "--pid", strconv.Itoa(pid))
+		cmd := exec.CommandContext(ctx, HelperBinaryPath, "--get-restore-tid", "--pid", strconv.Itoa(pid))
 		if libDir != "" {
 			cmd.Env = prependLibraryPath(os.Environ(), libDir)
 		}

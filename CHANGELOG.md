@@ -124,14 +124,16 @@ commit-level history for each release is on its
   the annotation stay on the driver-managed checkpoint path even when
   PageBroker runs with a 615+ user-mode driver. Opted-in Pods fail fast before
   locking if PageBroker lacks CustomStorage (`CustomStorageUnavailable`), if
-  the annotation is malformed (`CustomStorageMisconfigured`), or if any CUDA
-  process's `/proc/<pid>/maps` does not map a versioned `libcuda.so` >= 615
-  (`CustomStorageDriverMismatch`). An optional `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR`
-  agent environment variable scopes forward-compat `LD_LIBRARY_PATH` to
-  per-call `cuda-checkpoint-helper` probes for opted-in Pods without modifying
-  the agent's global environment. CustomStorage manifests record verified
-  driver file paths so restores fail fast if the destination container lacks
-  them.
+  the annotation is malformed (`CustomStorageMisconfigured`), if any process
+  in the container mapped a `libcuda.so` older than 615 or unversioned
+  (`CustomStorageDriverMismatch`), or if no CUDA processes were detected
+  (`CustomStorageNoCUDAProcesses`). An optional
+  `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` agent environment variable (validated at
+  startup as an existing absolute directory) scopes forward-compat
+  `LD_LIBRARY_PATH` to per-call `cuda-checkpoint-helper` probes for opted-in
+  Pods without modifying the agent's global environment. CustomStorage
+  manifests record verified driver file paths so restores fail fast if the
+  destination container lacks them.
 - A restore that the compatibility checks refuse, or whose preflight fails,
   now ends its destination containers the way a failed restore does: the agent
   writes `restore-failed` and kills each one, so it starts without a restore at

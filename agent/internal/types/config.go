@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -95,6 +96,36 @@ func (c *AgentConfig) Validate() error {
 			Field:   "criu.decompressThreads",
 			Message: fmt.Sprintf("criu.decompressThreads must be between 0 and %d", MaxDecompressThreads),
 		}
+	}
+	c.CustomStorageLibDir = strings.TrimSpace(c.CustomStorageLibDir)
+	if c.CustomStorageLibDir != "" {
+		if strings.Contains(c.CustomStorageLibDir, ":") {
+			return &ConfigError{
+				Field:   "customStorageLibDir",
+				Message: fmt.Sprintf("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q must be a single directory path", c.CustomStorageLibDir),
+			}
+		}
+		cleaned := filepath.Clean(c.CustomStorageLibDir)
+		if !filepath.IsAbs(cleaned) {
+			return &ConfigError{
+				Field:   "customStorageLibDir",
+				Message: fmt.Sprintf("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q must be an absolute path", c.CustomStorageLibDir),
+			}
+		}
+		info, err := os.Stat(cleaned)
+		if err != nil {
+			return &ConfigError{
+				Field:   "customStorageLibDir",
+				Message: fmt.Sprintf("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q cannot be accessed: %v", cleaned, err),
+			}
+		}
+		if !info.IsDir() {
+			return &ConfigError{
+				Field:   "customStorageLibDir",
+				Message: fmt.Sprintf("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q must be a directory", cleaned),
+			}
+		}
+		c.CustomStorageLibDir = cleaned
 	}
 	if err := c.Checkpoint.Validate(); err != nil {
 		return err

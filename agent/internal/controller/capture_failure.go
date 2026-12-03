@@ -26,6 +26,10 @@ const (
 	// CustomStorage when any CUDA process mapped a libcuda.so older than 615
 	// (or no verifiable libcuda.so).
 	reasonCustomStorageDriverMismatch = "CustomStorageDriverMismatch"
+	// reasonCustomStorageNoCUDAProcesses fails a capture that opted into
+	// CustomStorage when no CUDA processes were detected in the container
+	// (for example a CPU-only workload or an unset SNAPSHOT_CUSTOM_STORAGE_LIB_DIR).
+	reasonCustomStorageNoCUDAProcesses = "CustomStorageNoCUDAProcesses"
 	// reasonCustomStorageUnavailable fails a capture that opted into
 	// CustomStorage on a node whose PageBroker does not support it.
 	reasonCustomStorageUnavailable = "CustomStorageUnavailable"
@@ -52,6 +56,9 @@ func classifyCaptureFailure(err error) captureFailure {
 	}
 	if errors.Is(cause, cuda.ErrCustomStorageDriverMismatch) {
 		return captureFailure{reason: reasonCustomStorageDriverMismatch}
+	}
+	if errors.Is(cause, cuda.ErrCustomStorageNoCUDAProcesses) {
+		return captureFailure{reason: reasonCustomStorageNoCUDAProcesses}
 	}
 	if errors.Is(cause, executor.ErrCustomStorageUnavailable) {
 		return captureFailure{reason: reasonCustomStorageUnavailable}

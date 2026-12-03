@@ -54,10 +54,11 @@ func TestVerifyCustomStorageDriver(t *testing.T) {
 		}, paths)
 	})
 
-	t.Run("rejects empty CUDA PID list", func(t *testing.T) {
+	t.Run("rejects empty CUDA PID list with no-CUDA-processes error", func(t *testing.T) {
 		_, err := VerifyCustomStorageDriver(t.TempDir(), nil)
 		require.Error(t, err)
-		assert.ErrorIs(t, err, ErrCustomStorageDriverMismatch)
+		assert.ErrorIs(t, err, ErrCustomStorageNoCUDAProcesses)
+		assert.False(t, errors.Is(err, ErrCustomStorageDriverMismatch))
 	})
 
 	for _, tc := range []struct {
@@ -67,7 +68,7 @@ func TestVerifyCustomStorageDriver(t *testing.T) {
 	}{
 		{
 			name: "rejects 595 host UMD",
-			maps: "7f0000000000-7f0000100000 r-xp 00000000 08:01 10 /usr/lib/x86_64-linux-gnu/libcuda.so.595.91.07\n",
+			maps: "7f0000000000-7f0000100000 r-xp 00000000 08:01 10 /usr/lib/x86_64-linux-gnu/libcuda.so.595.00.00\n",
 			want: "driver major 595",
 		},
 		{
@@ -98,7 +99,7 @@ func TestVerifyCustomStorageDriver(t *testing.T) {
 		{
 			name: "rejects mixed 615 and 595 mappings in one process",
 			maps: "7f0000000000-7f0000100000 r-xp 00000000 00:3a 10 /usr/local/cuda-13.4/compat/libcuda.so.615.05.01\n" +
-				"7f0000200000-7f0000300000 r-xp 00000000 08:01 11 /usr/lib/x86_64-linux-gnu/libcuda.so.595.91.07\n",
+				"7f0000200000-7f0000300000 r-xp 00000000 08:01 11 /usr/lib/x86_64-linux-gnu/libcuda.so.595.00.00\n",
 			want: "driver major 595",
 		},
 	} {
@@ -117,7 +118,7 @@ func TestVerifyCustomStorageDriver(t *testing.T) {
 		writeProcMaps(t, procRoot, 401,
 			"7f0000000000-7f0000100000 r-xp 00000000 00:3a 10 /usr/local/cuda-13.4/compat/libcuda.so.615.05.01\n")
 		writeProcMaps(t, procRoot, 402,
-			"7f0000000000-7f0000100000 r-xp 00000000 08:01 11 /usr/lib/x86_64-linux-gnu/libcuda.so.595.91.07\n")
+			"7f0000000000-7f0000100000 r-xp 00000000 08:01 11 /usr/lib/x86_64-linux-gnu/libcuda.so.595.00.00\n")
 
 		_, err := VerifyCustomStorageDriver(procRoot, []int{401, 402})
 		require.Error(t, err)
@@ -138,16 +139,18 @@ func TestFindIncompatibleCustomStorageDriver(t *testing.T) {
 	// Non-CUDA parent process without libcuda.so is ignored.
 	writeProcMaps(t, procRoot, 10, "7f0000000000-7f0000100000 r-xp 00000000 08:01 1 /usr/bin/python3\n")
 	// Child process with host 595 UMD is caught.
-	writeProcMaps(t, procRoot, 11, "7f0000000000-7f0000100000 r-xp 00000000 08:01 2 /usr/lib/x86_64-linux-gnu/libcuda.so.595.91.07\n")
+	writeProcMaps(t, procRoot, 11, "7f0000000000-7f0000100000 r-xp 00000000 08:01 2 /usr/lib/x86_64-linux-gnu/libcuda.so.595.00.00\n")
 
 	err := FindIncompatibleCustomStorageDriver(procRoot, []int{10, 11})
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrCustomStorageDriverMismatch)
 	assert.ErrorContains(t, err, "595")
+	assert.False(t, HasCompatibleCustomStorageDriver(procRoot, []int{10, 11}))
 
-	// Compatible 615 process returns nil.
+	// Compatible 615 process returns nil and is recognized as compatible.
 	writeProcMaps(t, procRoot, 11, "7f0000000000-7f0000100000 r-xp 00000000 00:3a 2 /usr/local/cuda-13.4/compat/libcuda.so.615.05.01\n")
 	assert.NoError(t, FindIncompatibleCustomStorageDriver(procRoot, []int{10, 11}))
+	assert.True(t, HasCompatibleCustomStorageDriver(procRoot, []int{10, 11}))
 }
 
 func TestFilterProcessesWithLibraryDirScoping(t *testing.T) {
@@ -157,9 +160,9 @@ func TestFilterProcessesWithLibraryDirScoping(t *testing.T) {
 	script := "#!/bin/sh\nprintf '%s\\n' \"${LD_LIBRARY_PATH-UNSET}\" >> \"" + recordFile + "\"\necho 42\n"
 	require.NoError(t, os.WriteFile(fakeHelper, []byte(script), 0o755))
 
-	origHelper := helperBinaryPath
-	helperBinaryPath = fakeHelper
-	t.Cleanup(func() { helperBinaryPath = origHelper })
+	origHelper := HelperBinaryPath
+	HelperBinaryPath = fakeHelper
+	t.Cleanup(func() { HelperBinaryPath = origHelper })
 
 	t.Setenv("LD_LIBRARY_PATH", "/host/lib")
 

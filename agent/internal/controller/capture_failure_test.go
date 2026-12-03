@@ -36,6 +36,7 @@ func TestClassifyCaptureFailure(t *testing.T) {
 		{"the staged data is gone", pagebroker.NewFailureError(pagebroker.Failure_TRANSACTION_NOT_FOUND, ""), reasonStagedDataLost, false},
 		{"the transaction expired", pagebroker.NewFailureError(pagebroker.Failure_TRANSACTION_EXPIRED, ""), reasonStagedDataLost, false},
 		{"custom storage driver mismatch is terminal", fmt.Errorf("checkpoint: %w", cuda.ErrCustomStorageDriverMismatch), reasonCustomStorageDriverMismatch, false},
+		{"custom storage no CUDA processes is terminal", fmt.Errorf("checkpoint: %w", cuda.ErrCustomStorageNoCUDAProcesses), reasonCustomStorageNoCUDAProcesses, false},
 		{"custom storage unavailable is terminal", fmt.Errorf("checkpoint: %w", executor.ErrCustomStorageUnavailable), reasonCustomStorageUnavailable, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -2318,15 +2318,51 @@ func TestVerifyCustomStorageRestoreDriverFiles(t *testing.T) {
 		t.Fatalf("non-absolute driver path should fail, got: %v", err)
 	}
 
-	// Once present in target rootfs, check passes.
-	fullPath := filepath.Join(targetRoot, compatRel)
-	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+	// Dangling symlink at the recorded path must fail.
+	danglingLink := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.99")
+	if err := os.MkdirAll(filepath.Dir(danglingLink), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.Symlink("/nonexistent/libcuda.so.615.05.99", danglingLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.99"}); err == nil {
+		t.Fatal("dangling symlink driver path should fail")
+	}
+
+	// Directory at the recorded path must fail.
+	dirAsFile := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.02")
+	if err := os.MkdirAll(dirAsFile, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.02"}); err == nil || !strings.Contains(err.Error(), "directory") {
+		t.Fatalf("directory driver path should fail, got: %v", err)
+	}
+
+	// ENOTDIR (regular file used as parent directory) must fail.
+	notDir := filepath.Join(targetRoot, "usr/local/not-a-dir")
+	if err := os.WriteFile(notDir, []byte("file"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/not-a-dir/libcuda.so.615.05.01"}); err == nil {
+		t.Fatal("ENOTDIR driver path should fail")
+	}
+
+	// Once present as a regular file in target rootfs, check passes.
+	fullPath := filepath.Join(targetRoot, compatRel)
 	if err := os.WriteFile(fullPath, []byte("stub"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{compatAbs}); err != nil {
 		t.Fatalf("present driver file failed: %v", err)
+	}
+
+	// Valid relative symlink to a regular file also passes.
+	validLink := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.00")
+	if err := os.Symlink("libcuda.so.615.05.01", validLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.00"}); err != nil {
+		t.Fatalf("valid relative symlink driver file failed: %v", err)
 	}
 }

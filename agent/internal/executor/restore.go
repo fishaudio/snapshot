@@ -541,8 +541,12 @@ func verifyCustomStorageRestoreDriverFiles(targetRoot string, driverPaths []stri
 		if !filepath.IsAbs(clean) {
 			return fmt.Errorf("CustomStorage manifest records non-absolute driver path %q", p)
 		}
-		if _, err := os.Lstat(filepath.Join(targetRoot, clean)); os.IsNotExist(err) {
-			return fmt.Errorf("CustomStorage restore target is missing required CUDA user-mode driver file %q", clean)
+		info, err := os.Stat(filepath.Join(targetRoot, clean))
+		if err != nil {
+			return fmt.Errorf("CustomStorage restore target cannot access required CUDA user-mode driver file %q: %w", clean, err)
+		}
+		if info.IsDir() {
+			return fmt.Errorf("CustomStorage restore target path %q is a directory, not a CUDA user-mode driver file", clean)
 		}
 	}
 	return nil

@@ -12,6 +12,8 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -758,7 +760,7 @@ func TestCheckpointCustomStorageOptInIsolation(t *testing.T) {
 		procRoot := t.TempDir()
 		require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "777"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(procRoot, "777", "maps"),
-			[]byte("7f0000000000-7f0000100000 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libcuda.so.595.91.07\n"), 0o600))
+			[]byte("7f0000000000-7f0000100000 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libcuda.so.595.00.00\n"), 0o600))
 		origProc := hostProcPath
 		hostProcPath = procRoot
 		t.Cleanup(func() { hostProcPath = origProc })
@@ -825,19 +827,24 @@ func TestCheckpointCustomStorageOptInIsolation(t *testing.T) {
 
 		var capturedManifest *types.CheckpointManifest
 		var capturedGPU *pagebroker.CustomStorageExecution
+		var capturedJobFile string
 		originalCapture := captureCheckpointFunc
 		t.Cleanup(func() { captureCheckpointFunc = originalCapture })
 		captureCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, data *types.CheckpointManifest,
-			_ *types.CheckpointContainerSnapshot, _ string, _ string, _ logr.Logger, gpu *pagebroker.CustomStorageExecution,
+			_ *types.CheckpointContainerSnapshot, _ string, cudaJobFile string, _ logr.Logger, gpu *pagebroker.CustomStorageExecution,
 		) (*checkpointPhaseTimings, error) {
 			capturedManifest = data
+			capturedJobFile = cudaJobFile
 			capturedGPU = gpu
 			return &checkpointPhaseTimings{}, nil
 		}
 
-		// Provide a dummy job file in the fake rootfs so StageJobFile passes on the
-		// driver-managed path (which only runs when usePageBrokerGPU is false).
+		// Create a real dummy job file in the fake rootfs to prove the non-opt-in
+		// path still runs StageJobFile and passes it to captureCheckpointFunc.
 		rootFS := t.TempDir()
+		jobFile := filepath.Join(rootFS, podcontract.CUDAJobFilePath)
+		require.NoError(t, os.MkdirAll(filepath.Dir(jobFile), 0o700))
+		require.NoError(t, os.WriteFile(jobFile, []byte("job-state"), 0o600))
 		_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
 			func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 				return &types.CheckpointContainerSnapshot{
@@ -854,6 +861,7 @@ func TestCheckpointCustomStorageOptInIsolation(t *testing.T) {
 		assert.True(t, sawStaged, "non-opt-in Pod must use PrepareStagedCheckpoint")
 		assert.False(t, sawDirect, "non-opt-in Pod must never use PrepareDirectCheckpoint")
 		assert.Nil(t, capturedGPU, "non-opt-in Pod must not pass a PageBroker GPU execution")
+		assert.Equal(t, jobFile, capturedJobFile, "non-opt-in Pod must stage and pass the CUDA job file")
 		require.NotNil(t, capturedManifest)
 		assert.False(t, capturedManifest.CUDA.CustomStorage)
 		assert.Empty(t, capturedManifest.CUDA.CustomStorageDriverPaths)
@@ -882,7 +890,7 @@ func TestCheckpointCustomStorageOptInIsolation(t *testing.T) {
 		procRoot := t.TempDir()
 		require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "5950"), 0o755))
 		require.NoError(t, os.WriteFile(filepath.Join(procRoot, "5950", "maps"),
-			[]byte("7f0000000000-7f0000100000 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libcuda.so.595.91.07\n"), 0o600))
+			[]byte("7f0000000000-7f0000100000 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libcuda.so.595.00.00\n"), 0o600))
 		origProc := hostProcPath
 		hostProcPath = procRoot
 		t.Cleanup(func() { hostProcPath = origProc })
@@ -979,21 +987,28 @@ func TestCheckpointCustomStorageOptInIsolation(t *testing.T) {
 
 		var capturedManifest *types.CheckpointManifest
 		var capturedGPU *pagebroker.CustomStorageExecution
+		var capturedJobFile string
 		originalCapture := captureCheckpointFunc
 		t.Cleanup(func() { captureCheckpointFunc = originalCapture })
 		captureCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, data *types.CheckpointManifest,
-			_ *types.CheckpointContainerSnapshot, _ string, _ string, _ logr.Logger, gpu *pagebroker.CustomStorageExecution,
+			_ *types.CheckpointContainerSnapshot, _ string, cudaJobFile string, _ logr.Logger, gpu *pagebroker.CustomStorageExecution,
 		) (*checkpointPhaseTimings, error) {
 			capturedManifest = data
+			capturedJobFile = cudaJobFile
 			capturedGPU = gpu
 			return &checkpointPhaseTimings{}, nil
 		}
+
+		rootFS := t.TempDir()
+		jobFile := filepath.Join(rootFS, podcontract.CUDAJobFilePath)
+		require.NoError(t, os.MkdirAll(filepath.Dir(jobFile), 0o700))
+		require.NoError(t, os.WriteFile(jobFile, []byte("job-state"), 0o600))
 
 		_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
 			func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 				return &types.CheckpointContainerSnapshot{
 					PID:          6150,
-					RootFS:       t.TempDir(),
+					RootFS:       rootFS,
 					CUDAHostPIDs: []int{6150},
 					CUDANSPIDs:   []int{1},
 					GPUs:         compat.GPUInfo{Devices: []compat.GPUDevice{{UUID: "GPU-source"}}},
@@ -1004,8 +1019,200 @@ func TestCheckpointCustomStorageOptInIsolation(t *testing.T) {
 
 		assert.True(t, sawDirect, "opt-in 615 Pod must use PrepareDirectCheckpoint")
 		assert.NotNil(t, capturedGPU, "opt-in 615 Pod must receive a PageBroker GPU execution")
+		assert.Empty(t, capturedJobFile, "CustomStorage capture must skip staging a CUDA job file")
 		require.NotNil(t, capturedManifest)
 		assert.True(t, capturedManifest.CUDA.CustomStorage)
 		assert.Equal(t, []string{compatPath}, capturedManifest.CUDA.CustomStorageDriverPaths)
+	})
+}
+
+type inspectFixtureRuntime struct {
+	checkpointPathRuntime
+	pid int
+}
+
+func (r inspectFixtureRuntime) ResolveContainer(context.Context, string) (int, *specs.Spec, error) {
+	return r.pid, &specs.Spec{}, nil
+}
+
+func (r inspectFixtureRuntime) ResolveContainerImageID(context.Context, string) (string, error) {
+	return "sha256:fixture", nil
+}
+
+func writeInspectProcEntry(t *testing.T, procRoot string, hostPID, nsPID int, maps string) {
+	t.Helper()
+	dir := filepath.Join(procRoot, strconv.Itoa(hostPID))
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	status := fmt.Sprintf("Name:\tworker\nPPid:\t1\nNSpid:\t%d\t%d\n", hostPID, nsPID)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "status"), []byte(status), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "maps"), []byte(maps), 0o600))
+}
+
+func newInspectFixtureDeps(procRoot string, rootFS string, treePIDs []int) containerHostDeps {
+	return containerHostDeps{
+		procRoot:      procRoot,
+		resolveCgroup: func(int) (string, error) { return "", nil },
+		getRootFS:     func(int) (string, error) { return rootFS, nil },
+		getUpperDir:   func(int) (string, error) { return rootFS, nil },
+		readMountInfo: func(int) ([]types.MountInfo, error) { return nil, nil },
+		getNetNSInode: func(int) (uint64, error) { return 42, nil },
+		processTree:   func(int) []int { return treePIDs },
+		resolveGPUs: func(context.Context, string, int, *specs.Spec, CheckpointRequest, logr.Logger) (compat.GPUInfo, map[string]string, time.Duration, error) {
+			return compat.GPUInfo{Devices: []compat.GPUDevice{{UUID: "GPU-source"}}}, map[string]string{}, 0, nil
+		},
+	}
+}
+
+func TestInspectContainerCustomStorageHelperAndDriverGating(t *testing.T) {
+	const (
+		maps595 = "7f0000000000-7f0000100000 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libcuda.so.595.00.00\n"
+		maps615 = "7f0000000000-7f0000100000 r-xp 00000000 00:3a 2 /usr/local/cuda-13.4/compat/libcuda.so.615.05.01\n"
+		mapsCPU = "7f0000000000-7f0000100000 r-xp 00000000 08:01 3 /usr/bin/python3\n"
+	)
+
+	installFakeHelper := func(t *testing.T, matchPID int) string {
+		t.Helper()
+		dir := t.TempDir()
+		logFile := filepath.Join(dir, "helper.log")
+		helper := filepath.Join(dir, "fake-helper")
+		// Record "<pid>|<LD_LIBRARY_PATH>" for every probe and return a restore
+		// TID only for matchPID (0 matches none).
+		script := fmt.Sprintf(`#!/bin/sh
+pid=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--pid" ]; then
+    shift
+    pid="$1"
+  fi
+  shift
+done
+printf '%%s|%%s\n' "$pid" "${LD_LIBRARY_PATH-UNSET}" >> %q
+if [ "$pid" = "%d" ]; then
+  echo 999
+  exit 0
+fi
+exit 1
+`, logFile, matchPID)
+		require.NoError(t, os.WriteFile(helper, []byte(script), 0o755))
+		orig := cuda.HelperBinaryPath
+		cuda.HelperBinaryPath = helper
+		t.Cleanup(func() { cuda.HelperBinaryPath = orig })
+		return logFile
+	}
+
+	t.Run("non-opt-in inspectContainer never passes CustomStorageLibDir to helper", func(t *testing.T) {
+		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
+		logFile := installFakeHelper(t, 101)
+		procRoot := t.TempDir()
+		writeInspectProcEntry(t, procRoot, 100, 1, mapsCPU)
+		writeInspectProcEntry(t, procRoot, 101, 2, maps595)
+
+		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{100, 101})
+		state, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 100}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-1",
+			CustomStorageRequested: false,
+			CustomStorageLibDir:    "/opt/cuda-compat",
+		}, deps)
+		require.NoError(t, err)
+		assert.Equal(t, []int{101}, state.CUDAHostPIDs)
+		assert.Equal(t, []int{2}, state.CUDANSPIDs)
+		assert.Equal(t, "/host/lib", os.Getenv("LD_LIBRARY_PATH"))
+
+		data, err := os.ReadFile(logFile)
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"100|/host/lib",
+			"101|/host/lib",
+		}, strings.Split(strings.TrimSpace(string(data)), "\n"))
+	})
+
+	t.Run("opt-in inspectContainer passes CustomStorageLibDir only to child helper", func(t *testing.T) {
+		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
+		logFile := installFakeHelper(t, 201)
+		procRoot := t.TempDir()
+		writeInspectProcEntry(t, procRoot, 200, 1, mapsCPU)
+		writeInspectProcEntry(t, procRoot, 201, 10, maps615)
+
+		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{200, 201})
+		state, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 200}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-2",
+			CustomStorageRequested: true,
+			CustomStorageLibDir:    "/opt/cuda-compat",
+		}, deps)
+		require.NoError(t, err)
+		assert.Equal(t, []int{201}, state.CUDAHostPIDs)
+		assert.Equal(t, []int{10}, state.CUDANSPIDs)
+		assert.Equal(t, "/host/lib", os.Getenv("LD_LIBRARY_PATH"))
+
+		data, err := os.ReadFile(logFile)
+		require.NoError(t, err)
+		assert.Equal(t, []string{
+			"200|/opt/cuda-compat:/host/lib",
+			"201|/opt/cuda-compat:/host/lib",
+		}, strings.Split(strings.TrimSpace(string(data)), "\n"))
+	})
+
+	t.Run("opt-in rejects mixed 615 and 595 processes before running helper", func(t *testing.T) {
+		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
+		// Helper would detect PID 301 (615) and miss PID 302 (595).
+		logFile := installFakeHelper(t, 301)
+		procRoot := t.TempDir()
+		writeInspectProcEntry(t, procRoot, 300, 1, mapsCPU)
+		writeInspectProcEntry(t, procRoot, 301, 2, maps615)
+		writeInspectProcEntry(t, procRoot, 302, 3, maps595)
+
+		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{300, 301, 302})
+		_, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 300}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-3",
+			CustomStorageRequested: true,
+			CustomStorageLibDir:    "/opt/cuda-compat",
+		}, deps)
+		require.ErrorIs(t, err, cuda.ErrCustomStorageDriverMismatch)
+		assert.ErrorContains(t, err, "302")
+		assert.ErrorContains(t, err, "595")
+		// Fail-closed ordering: helper must not even be invoked once maps reveal a 595 process.
+		_, statErr := os.Stat(logFile)
+		assert.True(t, os.IsNotExist(statErr), "helper must not run after pre-probe maps check fails")
+	})
+
+	t.Run("opt-in with undetected 615 process and unset LIB_DIR reports ErrCustomStorageNoCUDAProcesses", func(t *testing.T) {
+		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
+		logFile := installFakeHelper(t, 0)
+		procRoot := t.TempDir()
+		writeInspectProcEntry(t, procRoot, 400, 1, mapsCPU)
+		writeInspectProcEntry(t, procRoot, 401, 2, maps615)
+
+		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{400, 401})
+		_, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 400}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-4",
+			CustomStorageRequested: true,
+			CustomStorageLibDir:    "",
+		}, deps)
+		require.ErrorIs(t, err, cuda.ErrCustomStorageNoCUDAProcesses)
+		assert.False(t, errors.Is(err, cuda.ErrCustomStorageDriverMismatch))
+		assert.ErrorContains(t, err, "SNAPSHOT_CUSTOM_STORAGE_LIB_DIR is unset")
+
+		data, readErr := os.ReadFile(logFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, []string{
+			"400|/host/lib",
+			"401|/host/lib",
+		}, strings.Split(strings.TrimSpace(string(data)), "\n"))
+	})
+
+	t.Run("opt-in with no CUDA processes reports ErrCustomStorageNoCUDAProcesses", func(t *testing.T) {
+		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
+		_ = installFakeHelper(t, 0)
+		procRoot := t.TempDir()
+		writeInspectProcEntry(t, procRoot, 500, 1, mapsCPU)
+
+		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{500})
+		_, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 500}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-5",
+			CustomStorageRequested: true,
+			CustomStorageLibDir:    "/opt/cuda-compat",
+		}, deps)
+		require.ErrorIs(t, err, cuda.ErrCustomStorageNoCUDAProcesses)
+		assert.False(t, errors.Is(err, cuda.ErrCustomStorageDriverMismatch))
 	})
 }
