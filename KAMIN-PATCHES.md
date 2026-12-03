@@ -25,7 +25,7 @@ Status as of 2026-12-03.
 | 9 | `0ff9210b` | restore only into a container started with the snapshot's inputs (`nvidia.com/restore-match-inputs`, `RestoreInputsChanged`) | not covered; reason may collide with the restore-retry stack (#899, #902) |
 | 10 | `0fc5cb7c` | build CRIU with a patch that picks another link remap name when the name is taken, so containers of one Pod that share `/dev/shm` can be captured | CRIU: not covered; Snapshot: not covered |
 | 11 | `9b6dc90e` | give a source Pod to one capture at a time, so that its containers are captured in turn | not covered; same code as upstream main |
-| 12 | `f5a071be`, `b8fdc6ec`, `2caacfaa` | gate PageBroker GPU CustomStorage on per-Pod opt-in (`nvidia.com/snapshot-custom-storage`) and verified `libcuda.so` >= 615 | not covered |
+| 12 | `f5a071be`, `b8fdc6ec`, `2caacfaa`, `14ccd0a5` | gate PageBroker GPU CustomStorage on per-Pod opt-in (`nvidia.com/snapshot-custom-storage`) and verified `libcuda.so` >= 615 | not covered |
 | 13 | `6bc195b5`, `3c2d0dad` | skip MIG devices and MIG-enabled or MIG-pending GPUs in PageBroker GPU engine setup (fail-closed) | not covered |
 
 None of the patches has an upstream issue or pull request yet.
@@ -856,7 +856,8 @@ Commit `9b6dc90e` `fix(agent): give a source pod to one capture at a time`.
 
 Commits `f5a071be` `feat(agent): gate PageBroker GPU CustomStorage on per-pod opt-in and UMD version`,
 `b8fdc6ec` `fix(agent): harden CustomStorage opt-in discovery, driver checks, and restore validation`,
-and `2caacfaa` `fix(agent): defer LIB_DIR stat to opt-in capture, remove exported helper global, and resolve restore paths in root`.
+`2caacfaa` `fix(agent): defer LIB_DIR stat to opt-in capture, remove exported helper global, and resolve restore paths in root`,
+and `14ccd0a5` `test(agent): cover parent-traversal confinement and magic-link rejection in restore driver check`.
 
 - **What**: PageBroker GPU CustomStorage is no longer switched on node-wide
   whenever `cfg.CustomStorageAvailable` is true. A source Pod must opt in with
@@ -883,9 +884,10 @@ and `2caacfaa` `fix(agent): defer LIB_DIR stat to opt-in capture, remove exporte
   the agent's global environment. CustomStorage manifests record the verified
   container-view driver paths so restore fails fast via
   `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` and `fstat(S_IFREG)`
-  (resolving both relative and absolute symlinks inside the destination
-  container root and rejecting missing files, dangling symlinks, directories,
-  and non-regular files) if the destination container lacks them.
+  (confining both relative/`..` and absolute symlinks inside the destination
+  container root, rejecting magic links with `ELOOP`, and rejecting missing
+  files, dangling symlinks, directories, and non-regular files) if the
+  destination container lacks them.
 - **Chart scope**: `charts/snapshot` is intentionally unchanged in this patch
   and does not add `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` or forward-compat volume
   mounts yet; deployments enabling CustomStorage configure that environment
@@ -918,8 +920,8 @@ and `2caacfaa` `fix(agent): defer LIB_DIR stat to opt-in capture, remove exporte
   deferred `LIB_DIR` missing/later-appearing/non-dir behavior, and
   `ErrCustomStorageNoCUDAProcesses` when `LIB_DIR` is unset),
   `agent/internal/executor/restore_test.go` (including dangling symlink,
-  directory, `ENOTDIR`, absolute symlink inside target root, and host-escape
-  rejection),
+  directory, `ENOTDIR`, symlinks confined to the container root for absolute
+  and `..`-traversing targets, and magic-link `ELOOP` rejection),
   `agent/internal/controller/{podsnapshotcontent,attempt,capture_failure}_test.go`,
   `agent/internal/types/config_test.go` (`TestAgentConfigValidateCustomStorageLibDir`),
   `operator/internal/controller/snapshotjob_reconciler_test.go`.
