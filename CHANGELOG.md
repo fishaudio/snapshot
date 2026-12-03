@@ -251,12 +251,15 @@ commit-level history for each release is on its
 
 ### Fixed
 
-- PageBroker GPU CustomStorage initialization now skips MIG slices and
-  MIG-enabled parent GPUs before retaining primary contexts or sizing pinned
-  transfer rings. On mixed nodes that run both MIG slices and whole GPUs,
-  PageBroker initializes only the non-MIG whole GPUs so MIG slices keep their
-  memory free and remain reconfigurable; on all-MIG nodes CustomStorage stays
-  disabled without holding any slice context.
+- PageBroker GPU CustomStorage initialization now skips MIG slices,
+  MIG-enabled parent GPUs, and GPUs with MIG mode pending enablement before
+  retaining primary contexts or sizing pinned transfer rings, failing closed
+  if non-MIG inventory cannot be verified via NVML or `/proc/driver/nvidia`.
+  On mixed nodes that run both MIG slices and whole GPUs, PageBroker
+  initializes only the non-MIG whole GPUs so MIG slices keep their memory free
+  and remain reconfigurable; on all-MIG nodes CustomStorage stays disabled
+  without holding any slice context. Inventory is sampled once at PageBroker
+  startup, so stop PageBroker before reconfiguring a whole GPU into MIG mode.
 - Several PodSnapshots of one Pod, such as the prefill and decode containers
   of a disaggregated serving unit, can be taken one after the other. The
   second capture no longer fails, and no longer kills the Pod's containers,

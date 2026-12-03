@@ -44,12 +44,19 @@ std::vector<size_t> RestoreSetupOrder(std::span<const size_t> extent_counts);
 
 // Non-MIG whole physical GPUs discovered on the host before CUDA retains
 // primary contexts. When authoritative is true, PageBroker initializes only
-// devices whose canonical UUID appears in whole_gpu_uuids, skipping both MIG
-// slices and MIG-enabled parent GPUs.
+// devices whose canonical UUID appears in whole_gpu_uuids, skipping MIG slices,
+// MIG-enabled parent GPUs, and GPUs with MIG mode pending enablement. When
+// authoritative is false, PageBroker fails closed and disables CustomStorage.
 struct WholeGpuInventory {
   bool authoritative = false;
   std::set<std::string> whole_gpu_uuids;
 };
+
+// Query NVML once (and shut it down immediately) to obtain the canonical UUIDs
+// of physical GPUs with MIG both currently disabled and not pending enablement.
+// Returns a non-authoritative inventory if library_path cannot be loaded or
+// initialized.
+WholeGpuInventory QueryNvmlWholeGpus(const char* library_path = "libnvidia-ml.so.1");
 
 // Read non-MIG physical GPU UUIDs from an NVIDIA driver procfs tree
 // (normally "/proc/driver/nvidia"). Physical GPUs with active MIG GPU

@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <iterator>
 #include <latch>
 #include <thread>
 #include <system_error>
@@ -239,11 +240,13 @@ protected:
   fs::path root_;
 };
 
-TEST_F(ProcfsMigFilterTest, MissingProcfsIsNotAuthoritative)
+TEST_F(ProcfsMigFilterTest, MissingProcfsIsNotAuthoritativeAndFailsClosed)
 {
   const auto inventory = ReadProcfsWholeGpus(root_ / "nonexistent");
   EXPECT_FALSE(inventory.authoritative);
-  EXPECT_TRUE(IsEligibleWholeGpu(kDevice, inventory));
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  const std::vector<std::string> enumerated{kDevice};
+  EXPECT_TRUE(FilterEligibleGpuIndices(enumerated, inventory).empty());
 }
 
 TEST_F(ProcfsMigFilterTest, MixedMigNodeKeepsOnlyNonMigWholeGpus)
@@ -309,6 +312,106 @@ TEST(EngineValidation, AuthoritativeInventoryRejectsInvalidAndMigUuids)
   EXPECT_FALSE(IsEligibleWholeGpu("MIG-00112233-4455-6677-8899-aabbccddeeff", inventory));
   EXPECT_FALSE(IsEligibleWholeGpu("GPU-ffffffff-ffff-ffff-ffff-ffffffffffff", inventory));
 }
+
+TEST(EngineValidation, NonAuthoritativeInventoryFailsClosed)
+{
+  const WholeGpuInventory inventory{};
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  const std::vector<std::string> enumerated{kDevice};
+  EXPECT_TRUE(FilterEligibleGpuIndices(enumerated, inventory).empty());
+}
+
+#ifdef PAGEBROKER_FAKE_NVML_PATH
+class NvmlMigFilterTest : public ::testing::Test {
+protected:
+  void SetUp() override
+  {
+    char directory[] = "/tmp/pagebroker-nvml-XXXXXX";
+    ASSERT_NE(mkdtemp(directory), nullptr);
+    root_ = directory;
+    shutdown_log_ = root_ / "shutdown.log";
+    ASSERT_EQ(setenv("FAKE_NVML_SHUTDOWN_LOG", shutdown_log_.c_str(), 1), 0);
+  }
+
+  void TearDown() override
+  {
+    unsetenv("FAKE_NVML_MODE");
+    unsetenv("FAKE_NVML_SHUTDOWN_LOG");
+    std::error_code error;
+    fs::remove_all(root_, error);
+    EXPECT_FALSE(error);
+  }
+
+  std::string ReadShutdownLog() const
+  {
+    std::ifstream in(shutdown_log_);
+    if (!in) {
+      return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+
+  fs::path root_;
+  fs::path shutdown_log_;
+};
+
+TEST_F(NvmlMigFilterTest, MixedModesPendingAndQueryFailures)
+{
+  ASSERT_EQ(setenv("FAKE_NVML_MODE", "mixed", 1), 0);
+  const auto inventory = QueryNvmlWholeGpus(PAGEBROKER_FAKE_NVML_PATH);
+  ASSERT_TRUE(inventory.authoritative);
+
+  const std::string whole_disabled = "GPU-11111111-1111-1111-1111-111111111111";
+  const std::string whole_unsupported = "GPU-22222222-2222-2222-2222-222222222222";
+  const std::string mig_enabled = "GPU-33333333-3333-3333-3333-333333333333";
+  const std::string mig_pending = "GPU-44444444-4444-4444-4444-444444444444";
+  const std::string mig_query_err = "GPU-55555555-5555-5555-5555-555555555555";
+  const std::string mig_slice_formatted = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+  EXPECT_EQ(inventory.whole_gpu_uuids, (std::set<std::string>{whole_disabled, whole_unsupported}));
+  EXPECT_EQ(ReadShutdownLog(), "shutdown\n");
+
+  const std::vector<std::string> enumerated{
+      mig_slice_formatted, whole_disabled, mig_enabled, mig_pending, mig_query_err, whole_unsupported};
+  EXPECT_EQ(FilterEligibleGpuIndices(enumerated, inventory), (std::vector<size_t>{1, 5}));
+}
+
+TEST_F(NvmlMigFilterTest, AllMigNodeReturnsAuthoritativeEmptyInventory)
+{
+  ASSERT_EQ(setenv("FAKE_NVML_MODE", "all_mig", 1), 0);
+  const auto inventory = QueryNvmlWholeGpus(PAGEBROKER_FAKE_NVML_PATH);
+  ASSERT_TRUE(inventory.authoritative);
+  EXPECT_TRUE(inventory.whole_gpu_uuids.empty());
+  EXPECT_EQ(ReadShutdownLog(), "shutdown\n");
+}
+
+TEST_F(NvmlMigFilterTest, InitFailureFailsClosedWithoutShutdown)
+{
+  ASSERT_EQ(setenv("FAKE_NVML_MODE", "init_fail", 1), 0);
+  const auto inventory = QueryNvmlWholeGpus(PAGEBROKER_FAKE_NVML_PATH);
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  EXPECT_TRUE(ReadShutdownLog().empty());
+}
+
+TEST_F(NvmlMigFilterTest, CountFailureShutsDownAndFailsClosed)
+{
+  ASSERT_EQ(setenv("FAKE_NVML_MODE", "count_fail", 1), 0);
+  const auto inventory = QueryNvmlWholeGpus(PAGEBROKER_FAKE_NVML_PATH);
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  EXPECT_EQ(ReadShutdownLog(), "shutdown\n");
+}
+
+TEST_F(NvmlMigFilterTest, MissingLibraryFailsClosed)
+{
+  const auto inventory = QueryNvmlWholeGpus("/nonexistent/libnvidia-ml.so.1");
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  EXPECT_TRUE(ReadShutdownLog().empty());
+}
+#endif
 
 } // namespace
 } // namespace snapshot::pagebroker::gpu

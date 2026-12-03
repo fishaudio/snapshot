@@ -119,82 +119,6 @@ NvmlSymbol(void* library, const char* name)
   return reinterpret_cast<Function>(dlsym(library, name));
 }
 
-// Query NVML once at startup (and shut it down immediately) to obtain the
-// authoritative set of physical GPUs with MIG disabled. Because MIG slices
-// carry MIG-* UUIDs and MIG-enabled parent GPUs report MIG mode enabled,
-// neither enters the returned allowlist and PageBroker never retains a primary
-// context on a MIG slice or MIG-enabled GPU.
-WholeGpuInventory
-QueryNvmlWholeGpus()
-{
-  void* library = dlopen("libnvidia-ml.so.1", RTLD_NOW | RTLD_LOCAL);
-  if (!library) {
-    return {};
-  }
-  using InitFn = NvmlReturn (*)();
-  using ShutdownFn = NvmlReturn (*)();
-  using GetCountFn = NvmlReturn (*)(unsigned int*);
-  using GetHandleFn = NvmlReturn (*)(unsigned int, NvmlDevice*);
-  using GetUuidFn = NvmlReturn (*)(NvmlDevice, char*, unsigned int);
-  using GetMigModeFn = NvmlReturn (*)(NvmlDevice, unsigned int*, unsigned int*);
-
-  const auto nvml_init = NvmlSymbol<InitFn>(library, "nvmlInit_v2");
-  const auto nvml_shutdown = NvmlSymbol<ShutdownFn>(library, "nvmlShutdown");
-  const auto nvml_count = NvmlSymbol<GetCountFn>(library, "nvmlDeviceGetCount_v2");
-  const auto nvml_handle = NvmlSymbol<GetHandleFn>(library, "nvmlDeviceGetHandleByIndex_v2");
-  const auto nvml_uuid = NvmlSymbol<GetUuidFn>(library, "nvmlDeviceGetUUID");
-  const auto nvml_mig_mode = NvmlSymbol<GetMigModeFn>(library, "nvmlDeviceGetMigMode");
-  if (!nvml_init || !nvml_shutdown || !nvml_count || !nvml_handle || !nvml_uuid || !nvml_mig_mode) {
-    std::fprintf(stderr, "NVML missing required MIG inspection symbols; falling back to procfs\n");
-    return {};
-  }
-  if (nvml_init() != kNvmlSuccess) {
-    std::fprintf(stderr, "NVML init failed during MIG inspection; falling back to procfs\n");
-    return {};
-  }
-  NvmlShutdownGuard guard(nvml_shutdown);
-
-  unsigned int device_count = 0;
-  if (nvml_count(&device_count) != kNvmlSuccess) {
-    std::fprintf(stderr, "NVML device count failed during MIG inspection; falling back to procfs\n");
-    return {};
-  }
-
-  WholeGpuInventory inventory;
-  inventory.authoritative = true;
-  for (unsigned int i = 0; i < device_count; ++i) {
-    NvmlDevice device = nullptr;
-    if (nvml_handle(i, &device) != kNvmlSuccess) {
-      std::fprintf(stderr, "NVML: failed to get handle for GPU %u; excluding from PageBroker\n", i);
-      continue;
-    }
-    char uuid_buf[kNvmlDeviceUuidBufferSize] = {};
-    if (nvml_uuid(device, uuid_buf, sizeof(uuid_buf)) != kNvmlSuccess) {
-      std::fprintf(stderr, "NVML: failed to read UUID for GPU %u; excluding from PageBroker\n", i);
-      continue;
-    }
-    std::string canonical;
-    if (!storage::CanonicalizeGPUUUID(uuid_buf, &canonical)) {
-      std::fprintf(stderr, "NVML: skipping non-whole GPU %u (%s)\n", i, uuid_buf);
-      continue;
-    }
-    unsigned int current_mode = 0;
-    unsigned int pending_mode = 0;
-    const auto status = nvml_mig_mode(device, &current_mode, &pending_mode);
-    if (status == kNvmlErrorNotSupported ||
-        (status == kNvmlSuccess && current_mode == kNvmlDeviceMigDisable)) {
-      inventory.whole_gpu_uuids.insert(std::move(canonical));
-    } else if (status == kNvmlSuccess) {
-      std::fprintf(stderr, "NVML: excluding MIG-enabled GPU %u (%s, mode=%u) from PageBroker\n",
-                   i, canonical.c_str(), current_mode);
-    } else {
-      std::fprintf(stderr, "NVML: failed to query MIG mode for GPU %u (%s, status=%d); excluding from PageBroker\n",
-                   i, canonical.c_str(), status);
-    }
-  }
-  return inventory;
-}
-
 std::string_view
 TrimAscii(std::string_view text)
 {
@@ -249,7 +173,9 @@ QueryWholeGpuInventory()
   if (auto procfs = ReadProcfsWholeGpus("/proc/driver/nvidia"); procfs.authoritative) {
     return procfs;
   }
-  std::fprintf(stderr, "warning: neither NVML nor /proc/driver/nvidia is available; MIG device filtering disabled\n");
+  std::fprintf(stderr,
+               "warning: neither NVML nor /proc/driver/nvidia is available; "
+               "failing closed and disabling PageBroker CustomStorage\n");
   return {};
 }
 
@@ -362,6 +288,82 @@ RestoreSetupOrder(std::span<const size_t> extent_counts)
 }
 
 WholeGpuInventory
+QueryNvmlWholeGpus(const char* library_path)
+{
+  if (!library_path || !*library_path) {
+    return {};
+  }
+  void* library = dlopen(library_path, RTLD_NOW | RTLD_LOCAL);
+  if (!library) {
+    return {};
+  }
+  using InitFn = NvmlReturn (*)();
+  using ShutdownFn = NvmlReturn (*)();
+  using GetCountFn = NvmlReturn (*)(unsigned int*);
+  using GetHandleFn = NvmlReturn (*)(unsigned int, NvmlDevice*);
+  using GetUuidFn = NvmlReturn (*)(NvmlDevice, char*, unsigned int);
+  using GetMigModeFn = NvmlReturn (*)(NvmlDevice, unsigned int*, unsigned int*);
+
+  const auto nvml_init = NvmlSymbol<InitFn>(library, "nvmlInit_v2");
+  const auto nvml_shutdown = NvmlSymbol<ShutdownFn>(library, "nvmlShutdown");
+  const auto nvml_count = NvmlSymbol<GetCountFn>(library, "nvmlDeviceGetCount_v2");
+  const auto nvml_handle = NvmlSymbol<GetHandleFn>(library, "nvmlDeviceGetHandleByIndex_v2");
+  const auto nvml_uuid = NvmlSymbol<GetUuidFn>(library, "nvmlDeviceGetUUID");
+  const auto nvml_mig_mode = NvmlSymbol<GetMigModeFn>(library, "nvmlDeviceGetMigMode");
+  if (!nvml_init || !nvml_shutdown || !nvml_count || !nvml_handle || !nvml_uuid || !nvml_mig_mode) {
+    std::fprintf(stderr, "NVML missing required MIG inspection symbols; falling back to procfs\n");
+    return {};
+  }
+  if (nvml_init() != kNvmlSuccess) {
+    std::fprintf(stderr, "NVML init failed during MIG inspection; falling back to procfs\n");
+    return {};
+  }
+  NvmlShutdownGuard guard(nvml_shutdown);
+
+  unsigned int device_count = 0;
+  if (nvml_count(&device_count) != kNvmlSuccess) {
+    std::fprintf(stderr, "NVML device count failed during MIG inspection; falling back to procfs\n");
+    return {};
+  }
+
+  WholeGpuInventory inventory;
+  inventory.authoritative = true;
+  for (unsigned int i = 0; i < device_count; ++i) {
+    NvmlDevice device = nullptr;
+    if (nvml_handle(i, &device) != kNvmlSuccess) {
+      std::fprintf(stderr, "NVML: failed to get handle for GPU %u; excluding from PageBroker\n", i);
+      continue;
+    }
+    char uuid_buf[kNvmlDeviceUuidBufferSize] = {};
+    if (nvml_uuid(device, uuid_buf, sizeof(uuid_buf)) != kNvmlSuccess) {
+      std::fprintf(stderr, "NVML: failed to read UUID for GPU %u; excluding from PageBroker\n", i);
+      continue;
+    }
+    std::string canonical;
+    if (!storage::CanonicalizeGPUUUID(uuid_buf, &canonical)) {
+      std::fprintf(stderr, "NVML: skipping non-whole GPU %u (%s)\n", i, uuid_buf);
+      continue;
+    }
+    unsigned int current_mode = 0;
+    unsigned int pending_mode = 0;
+    const auto status = nvml_mig_mode(device, &current_mode, &pending_mode);
+    if (status == kNvmlErrorNotSupported ||
+        (status == kNvmlSuccess && current_mode == kNvmlDeviceMigDisable &&
+         pending_mode == kNvmlDeviceMigDisable)) {
+      inventory.whole_gpu_uuids.insert(std::move(canonical));
+    } else if (status == kNvmlSuccess) {
+      std::fprintf(stderr,
+                   "NVML: excluding MIG-enabled or MIG-pending GPU %u (%s, current=%u, pending=%u) from PageBroker\n",
+                   i, canonical.c_str(), current_mode, pending_mode);
+    } else {
+      std::fprintf(stderr, "NVML: failed to query MIG mode for GPU %u (%s, status=%d); excluding from PageBroker\n",
+                   i, canonical.c_str(), status);
+    }
+  }
+  return inventory;
+}
+
+WholeGpuInventory
 ReadProcfsWholeGpus(const std::filesystem::path& nvidia_proc_root)
 {
   const auto gpus_dir = nvidia_proc_root / "gpus";
@@ -411,7 +413,7 @@ bool
 IsEligibleWholeGpu(const std::string& canonical_uuid, const WholeGpuInventory& inventory)
 {
   if (!inventory.authoritative) {
-    return true;
+    return false;
   }
   std::string normalized;
   if (!storage::CanonicalizeGPUUUID(canonical_uuid, &normalized)) {
@@ -576,17 +578,23 @@ struct GpuEngine::GpuEngineState {
     if (!count) {
       return;
     }
-    // Filter out MIG slices and MIG-enabled GPUs before retaining any CUDA
-    // primary context or budgeting pinned transfer rings. Retaining a context
-    // on a MIG slice consumes slice memory and blocks MIG reconfiguration.
+    // Filter out MIG slices, MIG-enabled GPUs, and MIG-pending GPUs before
+    // retaining any CUDA primary context or budgeting pinned transfer rings.
+    // Retaining a context on a MIG slice consumes slice memory and blocks MIG
+    // reconfiguration. Fail closed if non-MIG inventory cannot be verified.
     const auto whole_gpus = QueryWholeGpuInventory();
-    struct CandidateDevice {
+    if (!whole_gpus.authoritative) {
+      std::fprintf(stderr, "PageBroker CustomStorage disabled: could not verify non-MIG whole GPU inventory\n");
+      return;
+    }
+    struct EnumeratedDevice {
       CUdevice id;
       std::string label;
     };
-    std::vector<CandidateDevice> eligible;
-    eligible.reserve(static_cast<size_t>(count));
-    size_t skipped_mig = 0;
+    std::vector<EnumeratedDevice> enumerated;
+    std::vector<std::string> enumerated_uuids;
+    enumerated.reserve(static_cast<size_t>(count));
+    enumerated_uuids.reserve(static_cast<size_t>(count));
     for (int index = 0; index < count; ++index) {
       CUdevice id;
       CheckCuda(cuDeviceGet(&id, index), "get GPU device");
@@ -596,13 +604,25 @@ struct GpuEngine::GpuEngineState {
         continue;
       }
       label += " (" + uuid + ")";
-      if (!IsEligibleWholeGpu(uuid, whole_gpus)) {
+      enumerated.push_back({id, std::move(label)});
+      enumerated_uuids.push_back(std::move(uuid));
+    }
+    const auto eligible_indices = FilterEligibleGpuIndices(enumerated_uuids, whole_gpus);
+    std::vector<bool> keep(enumerated.size(), false);
+    for (const size_t idx : eligible_indices) {
+      keep[idx] = true;
+    }
+    std::vector<EnumeratedDevice> eligible;
+    eligible.reserve(eligible_indices.size());
+    size_t skipped_mig = 0;
+    for (size_t idx = 0; idx < enumerated.size(); ++idx) {
+      if (!keep[idx]) {
         std::fprintf(stderr, "skip %s: MIG device or MIG-enabled GPU; PageBroker CustomStorage supports whole GPUs only\n",
-                     label.c_str());
+                     enumerated[idx].label.c_str());
         ++skipped_mig;
         continue;
       }
-      eligible.push_back({id, std::move(label)});
+      eligible.push_back(std::move(enumerated[idx]));
     }
     if (eligible.empty()) {
       std::fprintf(stderr, "PageBroker CustomStorage disabled: no eligible non-MIG whole GPUs found (skipped %zu MIG device(s))\n",
@@ -621,8 +641,9 @@ struct GpuEngine::GpuEngineState {
       });
     }
     // The pinned-memory limit is configuration, not a GPU fault, so it still
-    // stops PageBroker. The check above counts every GPU; this one adds CUDA's
-    // allocation rounding for the GPUs that were kept, before any ring is pinned.
+    // stops PageBroker. The check above counts every eligible whole GPU; this
+    // one adds CUDA's allocation rounding for the GPUs that were kept, before
+    // any ring is pinned.
     size_t total_bytes = 0;
     for (const auto& [id, device] : devices) {
       (void)id;
