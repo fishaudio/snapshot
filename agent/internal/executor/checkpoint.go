@@ -318,6 +318,7 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 
 type containerHostDeps struct {
 	procRoot      string
+	helperBinary  string
 	resolveCgroup func(int) (string, error)
 	getRootFS     func(int) (string, error)
 	getUpperDir   func(int) (string, error)
@@ -368,9 +369,9 @@ func resolveCheckpointGPUs(ctx context.Context, procRoot string, pid int, ociSpe
 	return gpus, gpuDevicePaths, gpuDeviceMapDuration, nil
 }
 
-func discoverCheckpointCUDAProcesses(ctx context.Context, procRoot string, allPIDs []int, req CheckpointRequest, log logr.Logger) ([]int, error) {
+func discoverCheckpointCUDAProcesses(ctx context.Context, procRoot, helperBinary string, allPIDs []int, req CheckpointRequest, log logr.Logger) ([]int, error) {
 	if !req.CustomStorageRequested {
-		return cuda.FilterProcesses(ctx, allPIDs, log), nil
+		return cuda.FilterProcessesWithOptions(ctx, allPIDs, helperBinary, "", log), nil
 	}
 	// Fail closed before invoking the forward-compat helper probe: if any
 	// process in the container mapped an older (< 615) or unversioned
@@ -379,7 +380,21 @@ func discoverCheckpointCUDAProcesses(ctx context.Context, procRoot string, allPI
 	if err := cuda.FindIncompatibleCustomStorageDriver(procRoot, allPIDs); err != nil {
 		return nil, err
 	}
-	cudaHostPIDs := cuda.FilterProcessesWithLibraryDir(ctx, allPIDs, req.CustomStorageLibDir, log)
+	// Verify SNAPSHOT_CUSTOM_STORAGE_LIB_DIR on demand rather than at agent
+	// startup so a missing or unpopulated compat directory fails only opted-in
+	// Pods without disrupting the agent or non-opt-in workloads on the node.
+	if req.CustomStorageLibDir != "" {
+		info, err := os.Stat(req.CustomStorageLibDir)
+		if err != nil {
+			return nil, fmt.Errorf("%w: SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q cannot be accessed: %v",
+				ErrCustomStorageUnavailable, req.CustomStorageLibDir, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q is not a directory",
+				ErrCustomStorageUnavailable, req.CustomStorageLibDir)
+		}
+	}
+	cudaHostPIDs := cuda.FilterProcessesWithOptions(ctx, allPIDs, helperBinary, req.CustomStorageLibDir, log)
 	if len(cudaHostPIDs) == 0 {
 		if cuda.HasCompatibleCustomStorageDriver(procRoot, allPIDs) {
 			if req.CustomStorageLibDir == "" {
@@ -454,7 +469,7 @@ func inspectContainerWithDeps(ctx context.Context, rt snapshotruntime.Runtime, l
 
 	// Discover CUDA processes and GPU UUIDs
 	allPIDs := deps.processTree(pid)
-	cudaHostPIDs, err := discoverCheckpointCUDAProcesses(ctx, deps.procRoot, allPIDs, req, log)
+	cudaHostPIDs, err := discoverCheckpointCUDAProcesses(ctx, deps.procRoot, deps.helperBinary, allPIDs, req, log)
 	if err != nil {
 		return nil, 0, err
 	}

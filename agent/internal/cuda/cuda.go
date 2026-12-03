@@ -47,9 +47,10 @@ const (
 
 var podResourcesSocketPath = "/var/lib/kubelet/pod-resources/kubelet.sock"
 
-// HelperBinaryPath is the host cuda-checkpoint-helper executable path.
-// Tests may override it to substitute a fake helper binary.
-var HelperBinaryPath = DefaultHelperBinaryPath
+// helperBinaryPath is the default host cuda-checkpoint-helper executable path.
+// Kept unexported so external packages inject overrides explicitly via
+// FilterProcessesWithOptions rather than mutating package-global state.
+var helperBinaryPath = DefaultHelperBinaryPath
 
 var gpuUUIDPattern = regexp.MustCompile(`^GPU-[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
 
@@ -640,12 +641,22 @@ func FilterProcesses(ctx context.Context, allPIDs []int, log logr.Logger) []int 
 // libDir is non-empty. The agent's own process environment is never modified so
 // non-opt-in Pods continue using the host driver libraries.
 func FilterProcessesWithLibraryDir(ctx context.Context, allPIDs []int, libDir string, log logr.Logger) []int {
+	return FilterProcessesWithOptions(ctx, allPIDs, "", libDir, log)
+}
+
+// FilterProcessesWithOptions behaves like FilterProcessesWithLibraryDir while
+// allowing callers to specify the cuda-checkpoint-helper executable path
+// (defaulting to DefaultHelperBinaryPath when helperPath is empty).
+func FilterProcessesWithOptions(ctx context.Context, allPIDs []int, helperPath, libDir string, log logr.Logger) []int {
+	if helperPath == "" {
+		helperPath = helperBinaryPath
+	}
 	cudaPIDs := make([]int, 0, len(allPIDs))
 	for _, pid := range allPIDs {
 		if pid <= 0 {
 			continue
 		}
-		cmd := exec.CommandContext(ctx, HelperBinaryPath, "--get-restore-tid", "--pid", strconv.Itoa(pid))
+		cmd := exec.CommandContext(ctx, helperPath, "--get-restore-tid", "--pid", strconv.Itoa(pid))
 		if libDir != "" {
 			cmd.Env = prependLibraryPath(os.Environ(), libDir)
 		}

@@ -160,9 +160,9 @@ func TestFilterProcessesWithLibraryDirScoping(t *testing.T) {
 	script := "#!/bin/sh\nprintf '%s\\n' \"${LD_LIBRARY_PATH-UNSET}\" >> \"" + recordFile + "\"\necho 42\n"
 	require.NoError(t, os.WriteFile(fakeHelper, []byte(script), 0o755))
 
-	origHelper := HelperBinaryPath
-	HelperBinaryPath = fakeHelper
-	t.Cleanup(func() { HelperBinaryPath = origHelper })
+	origHelper := helperBinaryPath
+	helperBinaryPath = fakeHelper
+	t.Cleanup(func() { helperBinaryPath = origHelper })
 
 	t.Setenv("LD_LIBRARY_PATH", "/host/lib")
 

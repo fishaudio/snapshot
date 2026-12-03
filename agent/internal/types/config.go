@@ -112,19 +112,9 @@ func (c *AgentConfig) Validate() error {
 				Message: fmt.Sprintf("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q must be an absolute path", c.CustomStorageLibDir),
 			}
 		}
-		info, err := os.Stat(cleaned)
-		if err != nil {
-			return &ConfigError{
-				Field:   "customStorageLibDir",
-				Message: fmt.Sprintf("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q cannot be accessed: %v", cleaned, err),
-			}
-		}
-		if !info.IsDir() {
-			return &ConfigError{
-				Field:   "customStorageLibDir",
-				Message: fmt.Sprintf("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q must be a directory", cleaned),
-			}
-		}
+		// Only validate syntax at startup. Directory existence is checked on
+		// demand when an opted-in Pod is captured so a missing compat mount
+		// never crashes the agent or disrupts non-opt-in Pods on the node.
 		c.CustomStorageLibDir = cleaned
 	}
 	if err := c.Checkpoint.Validate(); err != nil {

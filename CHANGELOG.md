@@ -121,19 +121,23 @@ commit-level history for each release is on its
 - PageBroker GPU CustomStorage is now opt-in per source Pod via the
   `nvidia.com/snapshot-custom-storage: enabled` annotation (default disabled)
   instead of switching every Pod on a CustomStorage-capable node. Pods without
-  the annotation stay on the driver-managed checkpoint path even when
-  PageBroker runs with a 615+ user-mode driver. Opted-in Pods fail fast before
-  locking if PageBroker lacks CustomStorage (`CustomStorageUnavailable`), if
-  the annotation is malformed (`CustomStorageMisconfigured`), if any process
-  in the container mapped a `libcuda.so` older than 615 or unversioned
-  (`CustomStorageDriverMismatch`), or if no CUDA processes were detected
-  (`CustomStorageNoCUDAProcesses`). An optional
+  the annotation (or with `disabled`) stay on the driver-managed checkpoint
+  path even when PageBroker runs with a 615+ user-mode driver. Pods with a
+  malformed `nvidia.com/snapshot-custom-storage` annotation fail fast
+  (`CustomStorageMisconfigured` / `InvalidSpec`). Opted-in Pods fail fast
+  before locking if PageBroker lacks CustomStorage or the configured
+  `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` is unavailable (`CustomStorageUnavailable`),
+  if any process in the container mapped a `libcuda.so` older than 615 or
+  unversioned (`CustomStorageDriverMismatch`), or if no CUDA processes were
+  detected (`CustomStorageNoCUDAProcesses`). An optional
   `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` agent environment variable (validated at
-  startup as an existing absolute directory) scopes forward-compat
-  `LD_LIBRARY_PATH` to per-call `cuda-checkpoint-helper` probes for opted-in
-  Pods without modifying the agent's global environment. CustomStorage
-  manifests record verified driver file paths so restores fail fast if the
-  destination container lacks them.
+  startup for single absolute-path syntax and checked on disk only during
+  opt-in capture so a missing directory never blocks agent startup or
+  non-opt-in Pods) scopes forward-compat `LD_LIBRARY_PATH` to per-call
+  `cuda-checkpoint-helper` probes for opted-in Pods without modifying the
+  agent's global environment. CustomStorage manifests record verified driver
+  file paths and restore verifies them inside the destination container rootfs
+  via `openat2(RESOLVE_IN_ROOT)` before CRIU runs.
 - A restore that the compatibility checks refuse, or whose preflight fails,
   now ends its destination containers the way a failed restore does: the agent
   writes `restore-failed` and kills each one, so it starts without a restore at

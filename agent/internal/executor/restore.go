@@ -12,11 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
@@ -532,21 +534,47 @@ func validateCustomStorageRestore(req RestoreRequest, manifest *types.Checkpoint
 }
 
 // verifyCustomStorageRestoreDriverFiles checks that every libcuda.so path the
-// source CUDA processes mapped for a CustomStorage checkpoint is present in the
-// destination container's rootfs. Running this before CRIU avoids a mid-restore
-// failure or driver mismatch when a restore Pod omits the forward-compat mount.
+// source CUDA processes mapped for a CustomStorage checkpoint resolves to a
+// regular file inside targetRoot. Using openat2(RESOLVE_IN_ROOT) keeps both
+// relative and absolute symlinks anchored inside the destination container's
+// rootfs rather than resolving against the agent's root filesystem.
 func verifyCustomStorageRestoreDriverFiles(targetRoot string, driverPaths []string) error {
+	if len(driverPaths) == 0 {
+		return nil
+	}
+	rootFD, err := unix.Open(targetRoot, unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return fmt.Errorf("open CustomStorage restore target root %q: %w", targetRoot, err)
+	}
+	defer unix.Close(rootFD)
+
 	for _, p := range driverPaths {
 		clean := filepath.Clean(p)
 		if !filepath.IsAbs(clean) {
 			return fmt.Errorf("CustomStorage manifest records non-absolute driver path %q", p)
 		}
-		info, err := os.Stat(filepath.Join(targetRoot, clean))
+		rel := strings.TrimPrefix(clean, "/")
+		if rel == "" {
+			return fmt.Errorf("CustomStorage restore target path %q is a directory, not a CUDA user-mode driver file", clean)
+		}
+		fd, err := unix.Openat2(rootFD, rel, &unix.OpenHow{
+			Flags:   unix.O_PATH | unix.O_CLOEXEC,
+			Resolve: unix.RESOLVE_IN_ROOT | unix.RESOLVE_NO_MAGICLINKS,
+		})
 		if err != nil {
 			return fmt.Errorf("CustomStorage restore target cannot access required CUDA user-mode driver file %q: %w", clean, err)
 		}
-		if info.IsDir() {
+		var st unix.Stat_t
+		statErr := unix.Fstat(fd, &st)
+		_ = unix.Close(fd)
+		if statErr != nil {
+			return fmt.Errorf("stat CustomStorage restore driver file %q: %w", clean, statErr)
+		}
+		if st.Mode&unix.S_IFMT == unix.S_IFDIR {
 			return fmt.Errorf("CustomStorage restore target path %q is a directory, not a CUDA user-mode driver file", clean)
+		}
+		if st.Mode&unix.S_IFMT != unix.S_IFREG {
+			return fmt.Errorf("CustomStorage restore target path %q is not a regular file", clean)
 		}
 	}
 	return nil

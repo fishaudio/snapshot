@@ -2365,4 +2365,35 @@ func TestVerifyCustomStorageRestoreDriverFiles(t *testing.T) {
 	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.00"}); err != nil {
 		t.Fatalf("valid relative symlink driver file failed: %v", err)
 	}
+
+	// Absolute symlink targeting a file inside targetRoot must resolve within
+	// targetRoot (even though the absolute path does not exist on the host).
+	altTarget := filepath.Join(targetRoot, "opt/custom-compat/libcuda.so.615.05.01")
+	if err := os.MkdirAll(filepath.Dir(altTarget), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(altTarget, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	absInRootLink := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.10")
+	if err := os.Symlink("/opt/custom-compat/libcuda.so.615.05.01", absInRootLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.10"}); err != nil {
+		t.Fatalf("absolute symlink inside targetRoot should pass, got: %v", err)
+	}
+
+	// Absolute symlink pointing to a file that exists only on the host (not
+	// inside targetRoot) must fail rather than escaping into the host root.
+	hostOnlyFile := filepath.Join(t.TempDir(), "host-only-libcuda.so.615.05.01")
+	if err := os.WriteFile(hostOnlyFile, []byte("host"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	absHostEscapeLink := filepath.Join(targetRoot, "usr/local/cuda-13.4/compat/libcuda.so.615.05.20")
+	if err := os.Symlink(hostOnlyFile, absHostEscapeLink); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{"/usr/local/cuda-13.4/compat/libcuda.so.615.05.20"}); err == nil {
+		t.Fatal("absolute symlink escaping to host-only file should fail")
+	}
 }

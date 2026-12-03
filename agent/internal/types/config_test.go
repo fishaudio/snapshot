@@ -4,7 +4,6 @@
 package types
 
 import (
-	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -238,8 +237,6 @@ func TestAgentConfigLoadEnvOverridesCustomStorageLibDir(t *testing.T) {
 
 func TestAgentConfigValidateCustomStorageLibDir(t *testing.T) {
 	dir := t.TempDir()
-	regularFile := filepath.Join(dir, "libcuda.so")
-	require.NoError(t, os.WriteFile(regularFile, []byte("stub"), 0o600))
 
 	t.Run("accepts unset directory", func(t *testing.T) {
 		cfg := validAgentConfig()
@@ -253,11 +250,17 @@ func TestAgentConfigValidateCustomStorageLibDir(t *testing.T) {
 		assert.Equal(t, dir, cfg.CustomStorageLibDir)
 	})
 
+	t.Run("accepts nonexistent absolute directory at startup so non-opt-in pods are not disrupted", func(t *testing.T) {
+		missing := filepath.Join(dir, "not-yet-mounted")
+		cfg := validAgentConfig()
+		cfg.CustomStorageLibDir = missing + "/"
+		require.NoError(t, cfg.Validate())
+		assert.Equal(t, missing, cfg.CustomStorageLibDir)
+	})
+
 	for name, value := range map[string]string{
-		"relative path":   "opt/cuda-compat",
-		"nonexistent dir": filepath.Join(dir, "missing"),
-		"regular file":    regularFile,
-		"path list":       dir + ":" + dir,
+		"relative path": "opt/cuda-compat",
+		"path list":     dir + ":" + dir,
 	} {
 		t.Run("rejects "+name, func(t *testing.T) {
 			cfg := validAgentConfig()

@@ -1048,9 +1048,10 @@ func writeInspectProcEntry(t *testing.T, procRoot string, hostPID, nsPID int, ma
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "maps"), []byte(maps), 0o600))
 }
 
-func newInspectFixtureDeps(procRoot string, rootFS string, treePIDs []int) containerHostDeps {
+func newInspectFixtureDeps(procRoot, helperBinary, rootFS string, treePIDs []int) containerHostDeps {
 	return containerHostDeps{
 		procRoot:      procRoot,
+		helperBinary:  helperBinary,
 		resolveCgroup: func(int) (string, error) { return "", nil },
 		getRootFS:     func(int) (string, error) { return rootFS, nil },
 		getUpperDir:   func(int) (string, error) { return rootFS, nil },
@@ -1070,7 +1071,7 @@ func TestInspectContainerCustomStorageHelperAndDriverGating(t *testing.T) {
 		mapsCPU = "7f0000000000-7f0000100000 r-xp 00000000 08:01 3 /usr/bin/python3\n"
 	)
 
-	installFakeHelper := func(t *testing.T, matchPID int) string {
+	makeFakeHelper := func(t *testing.T, matchPID int) (string, string) {
 		t.Helper()
 		dir := t.TempDir()
 		logFile := filepath.Join(dir, "helper.log")
@@ -1094,24 +1095,23 @@ fi
 exit 1
 `, logFile, matchPID)
 		require.NoError(t, os.WriteFile(helper, []byte(script), 0o755))
-		orig := cuda.HelperBinaryPath
-		cuda.HelperBinaryPath = helper
-		t.Cleanup(func() { cuda.HelperBinaryPath = orig })
-		return logFile
+		return helper, logFile
 	}
 
 	t.Run("non-opt-in inspectContainer never passes CustomStorageLibDir to helper", func(t *testing.T) {
 		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
-		logFile := installFakeHelper(t, 101)
+		helper, logFile := makeFakeHelper(t, 101)
 		procRoot := t.TempDir()
 		writeInspectProcEntry(t, procRoot, 100, 1, mapsCPU)
 		writeInspectProcEntry(t, procRoot, 101, 2, maps595)
 
-		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{100, 101})
+		// Even when CustomStorageLibDir points to a missing path, non-opt-in
+		// Pods ignore it completely and keep working on the host UMD.
+		deps := newInspectFixtureDeps(procRoot, helper, t.TempDir(), []int{100, 101})
 		state, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 100}, logr.Discard(), CheckpointRequest{
 			ContainerID:            "ctr-1",
 			CustomStorageRequested: false,
-			CustomStorageLibDir:    "/opt/cuda-compat",
+			CustomStorageLibDir:    filepath.Join(t.TempDir(), "missing-compat"),
 		}, deps)
 		require.NoError(t, err)
 		assert.Equal(t, []int{101}, state.CUDAHostPIDs)
@@ -1128,16 +1128,17 @@ exit 1
 
 	t.Run("opt-in inspectContainer passes CustomStorageLibDir only to child helper", func(t *testing.T) {
 		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
-		logFile := installFakeHelper(t, 201)
+		helper, logFile := makeFakeHelper(t, 201)
+		compatDir := t.TempDir()
 		procRoot := t.TempDir()
 		writeInspectProcEntry(t, procRoot, 200, 1, mapsCPU)
 		writeInspectProcEntry(t, procRoot, 201, 10, maps615)
 
-		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{200, 201})
+		deps := newInspectFixtureDeps(procRoot, helper, t.TempDir(), []int{200, 201})
 		state, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 200}, logr.Discard(), CheckpointRequest{
 			ContainerID:            "ctr-2",
 			CustomStorageRequested: true,
-			CustomStorageLibDir:    "/opt/cuda-compat",
+			CustomStorageLibDir:    compatDir,
 		}, deps)
 		require.NoError(t, err)
 		assert.Equal(t, []int{201}, state.CUDAHostPIDs)
@@ -1147,25 +1148,26 @@ exit 1
 		data, err := os.ReadFile(logFile)
 		require.NoError(t, err)
 		assert.Equal(t, []string{
-			"200|/opt/cuda-compat:/host/lib",
-			"201|/opt/cuda-compat:/host/lib",
+			"200|" + compatDir + ":/host/lib",
+			"201|" + compatDir + ":/host/lib",
 		}, strings.Split(strings.TrimSpace(string(data)), "\n"))
 	})
 
 	t.Run("opt-in rejects mixed 615 and 595 processes before running helper", func(t *testing.T) {
 		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
 		// Helper would detect PID 301 (615) and miss PID 302 (595).
-		logFile := installFakeHelper(t, 301)
+		helper, logFile := makeFakeHelper(t, 301)
+		compatDir := t.TempDir()
 		procRoot := t.TempDir()
 		writeInspectProcEntry(t, procRoot, 300, 1, mapsCPU)
 		writeInspectProcEntry(t, procRoot, 301, 2, maps615)
 		writeInspectProcEntry(t, procRoot, 302, 3, maps595)
 
-		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{300, 301, 302})
+		deps := newInspectFixtureDeps(procRoot, helper, t.TempDir(), []int{300, 301, 302})
 		_, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 300}, logr.Discard(), CheckpointRequest{
 			ContainerID:            "ctr-3",
 			CustomStorageRequested: true,
-			CustomStorageLibDir:    "/opt/cuda-compat",
+			CustomStorageLibDir:    compatDir,
 		}, deps)
 		require.ErrorIs(t, err, cuda.ErrCustomStorageDriverMismatch)
 		assert.ErrorContains(t, err, "302")
@@ -1175,14 +1177,94 @@ exit 1
 		assert.True(t, os.IsNotExist(statErr), "helper must not run after pre-probe maps check fails")
 	})
 
+	t.Run("opt-in fails with ErrCustomStorageUnavailable when LIB_DIR is missing and succeeds once it appears", func(t *testing.T) {
+		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
+		helper, logFile := makeFakeHelper(t, 601)
+		compatDir := filepath.Join(t.TempDir(), "late-compat")
+
+		// Startup validation accepts the path even before the directory exists.
+		cfg := &types.AgentConfig{
+			Storage:             types.StorageSpec{Type: "pvc", BasePath: types.CheckpointBasePath},
+			PageBroker:          types.PageBrokerSpec{ControlSocketPath: "/pagebroker/control/pagebroker.sock"},
+			Restore:             types.RestoreSpec{TimeoutSeconds: 60},
+			CustomStorageLibDir: compatDir,
+		}
+		require.NoError(t, cfg.Validate())
+
+		procRoot := t.TempDir()
+		writeInspectProcEntry(t, procRoot, 600, 1, mapsCPU)
+		writeInspectProcEntry(t, procRoot, 601, 2, maps615)
+		deps := newInspectFixtureDeps(procRoot, helper, t.TempDir(), []int{600, 601})
+
+		// While missing, opt-in capture fails cleanly without invoking helper.
+		_, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 600}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-6a",
+			CustomStorageRequested: true,
+			CustomStorageLibDir:    cfg.CustomStorageLibDir,
+		}, deps)
+		require.ErrorIs(t, err, ErrCustomStorageUnavailable)
+		assert.ErrorContains(t, err, "SNAPSHOT_CUSTOM_STORAGE_LIB_DIR")
+		_, statErr := os.Stat(logFile)
+		assert.True(t, os.IsNotExist(statErr), "helper must not run when LIB_DIR is missing")
+
+		// Once the compat directory appears, opt-in capture succeeds.
+		require.NoError(t, os.MkdirAll(compatDir, 0o755))
+		state, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 600}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-6b",
+			CustomStorageRequested: true,
+			CustomStorageLibDir:    cfg.CustomStorageLibDir,
+		}, deps)
+		require.NoError(t, err)
+		assert.Equal(t, []int{601}, state.CUDAHostPIDs)
+		assert.Equal(t, []int{2}, state.CUDANSPIDs)
+
+		data, readErr := os.ReadFile(logFile)
+		require.NoError(t, readErr)
+		assert.Equal(t, []string{
+			"600|" + compatDir + ":/host/lib",
+			"601|" + compatDir + ":/host/lib",
+		}, strings.Split(strings.TrimSpace(string(data)), "\n"))
+	})
+
+	t.Run("opt-in fails with ErrCustomStorageUnavailable when LIB_DIR is permanently missing or not a directory", func(t *testing.T) {
+		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
+		helper, logFile := makeFakeHelper(t, 701)
+		procRoot := t.TempDir()
+		writeInspectProcEntry(t, procRoot, 700, 1, mapsCPU)
+		writeInspectProcEntry(t, procRoot, 701, 2, maps615)
+		deps := newInspectFixtureDeps(procRoot, helper, t.TempDir(), []int{700, 701})
+
+		missingDir := filepath.Join(t.TempDir(), "never-created")
+		_, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 700}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-7a",
+			CustomStorageRequested: true,
+			CustomStorageLibDir:    missingDir,
+		}, deps)
+		require.ErrorIs(t, err, ErrCustomStorageUnavailable)
+		assert.ErrorContains(t, err, "cannot be accessed")
+
+		regularFile := filepath.Join(t.TempDir(), "not-a-dir")
+		require.NoError(t, os.WriteFile(regularFile, []byte("file"), 0o600))
+		_, _, err = inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 700}, logr.Discard(), CheckpointRequest{
+			ContainerID:            "ctr-7b",
+			CustomStorageRequested: true,
+			CustomStorageLibDir:    regularFile,
+		}, deps)
+		require.ErrorIs(t, err, ErrCustomStorageUnavailable)
+		assert.ErrorContains(t, err, "is not a directory")
+
+		_, statErr := os.Stat(logFile)
+		assert.True(t, os.IsNotExist(statErr), "helper must not run when LIB_DIR is unavailable")
+	})
+
 	t.Run("opt-in with undetected 615 process and unset LIB_DIR reports ErrCustomStorageNoCUDAProcesses", func(t *testing.T) {
 		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
-		logFile := installFakeHelper(t, 0)
+		helper, logFile := makeFakeHelper(t, 0)
 		procRoot := t.TempDir()
 		writeInspectProcEntry(t, procRoot, 400, 1, mapsCPU)
 		writeInspectProcEntry(t, procRoot, 401, 2, maps615)
 
-		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{400, 401})
+		deps := newInspectFixtureDeps(procRoot, helper, t.TempDir(), []int{400, 401})
 		_, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 400}, logr.Discard(), CheckpointRequest{
 			ContainerID:            "ctr-4",
 			CustomStorageRequested: true,
@@ -1202,15 +1284,16 @@ exit 1
 
 	t.Run("opt-in with no CUDA processes reports ErrCustomStorageNoCUDAProcesses", func(t *testing.T) {
 		t.Setenv("LD_LIBRARY_PATH", "/host/lib")
-		_ = installFakeHelper(t, 0)
+		helper, _ := makeFakeHelper(t, 0)
+		compatDir := t.TempDir()
 		procRoot := t.TempDir()
 		writeInspectProcEntry(t, procRoot, 500, 1, mapsCPU)
 
-		deps := newInspectFixtureDeps(procRoot, t.TempDir(), []int{500})
+		deps := newInspectFixtureDeps(procRoot, helper, t.TempDir(), []int{500})
 		_, _, err := inspectContainerWithDeps(context.Background(), inspectFixtureRuntime{pid: 500}, logr.Discard(), CheckpointRequest{
 			ContainerID:            "ctr-5",
 			CustomStorageRequested: true,
-			CustomStorageLibDir:    "/opt/cuda-compat",
+			CustomStorageLibDir:    compatDir,
 		}, deps)
 		require.ErrorIs(t, err, cuda.ErrCustomStorageNoCUDAProcesses)
 		assert.False(t, errors.Is(err, cuda.ErrCustomStorageDriverMismatch))
