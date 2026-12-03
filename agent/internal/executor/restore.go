@@ -531,6 +531,23 @@ func validateCustomStorageRestore(req RestoreRequest, manifest *types.Checkpoint
 	return nil
 }
 
+// verifyCustomStorageRestoreDriverFiles checks that every libcuda.so path the
+// source CUDA processes mapped for a CustomStorage checkpoint is present in the
+// destination container's rootfs. Running this before CRIU avoids a mid-restore
+// failure or driver mismatch when a restore Pod omits the forward-compat mount.
+func verifyCustomStorageRestoreDriverFiles(targetRoot string, driverPaths []string) error {
+	for _, p := range driverPaths {
+		clean := filepath.Clean(p)
+		if !filepath.IsAbs(clean) {
+			return fmt.Errorf("CustomStorage manifest records non-absolute driver path %q", p)
+		}
+		if _, err := os.Lstat(filepath.Join(targetRoot, clean)); os.IsNotExist(err) {
+			return fmt.Errorf("CustomStorage restore target is missing required CUDA user-mode driver file %q", clean)
+		}
+	}
+	return nil
+}
+
 // lsmProfileFromSpec returns the security label the runtime gave the
 // placeholder container, in CRIU's lsm_profile form, so the restored
 // processes take the container's label, as runc does on its restores. A
@@ -682,6 +699,11 @@ func inspectRestore(
 
 	if err := inspectCompatibility(log, manifest, targetGPUs, gpuMountAliases, targetRoot, targetImageID, req.SkipCompatCheck); err != nil {
 		return nil, 0, err
+	}
+	if manifest.CUDA.CustomStorage {
+		if err := verifyCustomStorageRestoreDriverFiles(targetRoot, manifest.CUDA.CustomStorageDriverPaths); err != nil {
+			return nil, 0, err
+		}
 	}
 	// Even when policy checks are skipped, CUDA requires one target per source.
 	if len(targetGPUUUIDs) != len(manifest.CUDA.SourceGPUUUIDs) {

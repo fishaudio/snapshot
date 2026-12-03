@@ -2297,3 +2297,36 @@ func TestRestoreBoundFetchesMetadataAndStagesPublishedArtifact(t *testing.T) {
 		t.Fatalf("bound restore must mount via MountPageBroker, not MountArtifact: %+v", mounts)
 	}
 }
+
+func TestVerifyCustomStorageRestoreDriverFiles(t *testing.T) {
+	targetRoot := t.TempDir()
+	const compatRel = "usr/local/cuda-13.4/compat/libcuda.so.615.05.01"
+	const compatAbs = "/" + compatRel
+
+	// Legacy manifests without recorded paths remain accepted.
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, nil); err != nil {
+		t.Fatalf("empty driver paths rejected: %v", err)
+	}
+
+	// Missing compat file in destination container fails fast.
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{compatAbs}); err == nil || !strings.Contains(err.Error(), compatAbs) {
+		t.Fatalf("missing driver file should fail with path, got: %v", err)
+	}
+
+	// Non-absolute path is rejected.
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{compatRel}); err == nil || !strings.Contains(err.Error(), "non-absolute") {
+		t.Fatalf("non-absolute driver path should fail, got: %v", err)
+	}
+
+	// Once present in target rootfs, check passes.
+	fullPath := filepath.Join(targetRoot, compatRel)
+	if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(fullPath, []byte("stub"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := verifyCustomStorageRestoreDriverFiles(targetRoot, []string{compatAbs}); err != nil {
+		t.Fatalf("present driver file failed: %v", err)
+	}
+}

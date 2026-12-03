@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 )
@@ -21,6 +22,13 @@ const (
 	reasonStagingUnavailable = "StagingUnavailable"
 	reasonStagedDataLost     = "StagedDataLost"
 	reasonBrokerRejected     = "BrokerRejected"
+	// reasonCustomStorageDriverMismatch fails a capture that opted into
+	// CustomStorage when any CUDA process mapped a libcuda.so older than 615
+	// (or no verifiable libcuda.so).
+	reasonCustomStorageDriverMismatch = "CustomStorageDriverMismatch"
+	// reasonCustomStorageUnavailable fails a capture that opted into
+	// CustomStorage on a node whose PageBroker does not support it.
+	reasonCustomStorageUnavailable = "CustomStorageUnavailable"
 	// reasonInvalidCheckpointReadinessProbe fails a work order before the
 	// dump: its probe can never run, such as an HTTP probe on a port name the
 	// container doesn't have.
@@ -41,6 +49,12 @@ func classifyCaptureFailure(err error) captureFailure {
 	cause := captureCause(err)
 	if errors.Is(cause, context.DeadlineExceeded) {
 		return captureFailure{reason: reasonCheckpointTimeout}
+	}
+	if errors.Is(cause, cuda.ErrCustomStorageDriverMismatch) {
+		return captureFailure{reason: reasonCustomStorageDriverMismatch}
+	}
+	if errors.Is(cause, executor.ErrCustomStorageUnavailable) {
+		return captureFailure{reason: reasonCustomStorageUnavailable}
 	}
 	var failure *pagebroker.FailureError
 	if !errors.As(cause, &failure) {

@@ -89,6 +89,7 @@ func main() {
 		"node", cfg.NodeName,
 		"runtime", *runtimeType,
 		"criu_mem_compression", cfg.CRIUMemCompression,
+		"custom_storage_available", cfg.CustomStorageAvailable,
 	)
 
 	// The node controller handles both restore and capture paths.

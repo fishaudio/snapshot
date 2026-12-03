@@ -31,11 +31,21 @@ type AgentConfig struct {
 	// CRIUMemCompression reports that the node's CRIU can compress memory
 	// pages, as its feature check said at startup.
 	CRIUMemCompression bool `yaml:"-"`
+	// CustomStorageLibDir is an optional directory containing a forward-compat
+	// CUDA user-mode driver (libcuda.so.1 >= 615). When set via
+	// SNAPSHOT_CUSTOM_STORAGE_LIB_DIR, the agent passes it as LD_LIBRARY_PATH
+	// only to per-call cuda-checkpoint-helper probes for Pods that explicitly
+	// opt into CustomStorage. It is never added to the agent's own
+	// LD_LIBRARY_PATH so non-opt-in Pods continue using the host driver.
+	CustomStorageLibDir string `yaml:"-"`
 }
 
 func (c *AgentConfig) LoadEnvOverrides() {
 	if v := os.Getenv("NODE_NAME"); v != "" {
 		c.NodeName = v
+	}
+	if v := strings.TrimSpace(os.Getenv("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR")); v != "" {
+		c.CustomStorageLibDir = v
 	}
 }
 

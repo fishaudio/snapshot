@@ -222,3 +222,14 @@ func TestAgentConfigValidateCompressionSettings(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentConfigLoadEnvOverridesCustomStorageLibDir(t *testing.T) {
+	t.Setenv("NODE_NAME", "worker-node")
+	t.Setenv("SNAPSHOT_CUSTOM_STORAGE_LIB_DIR", " /opt/cuda-compat ")
+
+	cfg := validAgentConfig()
+	cfg.LoadEnvOverrides()
+
+	assert.Equal(t, "worker-node", cfg.NodeName)
+	assert.Equal(t, "/opt/cuda-compat", cfg.CustomStorageLibDir)
+}

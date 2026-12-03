@@ -43,6 +43,12 @@ const (
 	// targets under the CUDA interposer.
 	CuInterposeAnnotation = "nvidia.com/snapshot-multi-gpu"
 
+	// CustomStorageAnnotation opts a source Pod into PageBroker GPU
+	// CustomStorage checkpointing instead of driver-managed GPU checkpointing.
+	// Absent or "disabled" leaves the Pod on the driver-managed path even when
+	// PageBroker advertises CustomStorage support.
+	CustomStorageAnnotation = "nvidia.com/snapshot-custom-storage"
+
 	// DefaultSeccompLocalhostProfile is the kubelet-local profile installed by
 	// the Snapshot Helm chart to block io_uring for CRIU.
 	DefaultSeccompLocalhostProfile = "profiles/block-iouring.json"

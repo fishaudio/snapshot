@@ -240,7 +240,20 @@ func TestCheckpointPreparationFailure(t *testing.T) {
 					PageBroker:             types.PageBrokerSpec{ControlSocketPath: listener.Addr().String()},
 					CustomStorageAvailable: format == "custom-storage",
 				}
-				req := CheckpointRequest{ContentUID: "content-uid", ContainerName: "main"}
+				req := CheckpointRequest{
+					ContentUID:             "content-uid",
+					ContainerName:          "main",
+					CustomStorageRequested: format == "custom-storage",
+				}
+				if format == "custom-storage" {
+					procRoot := t.TempDir()
+					require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "1234"), 0o755))
+					require.NoError(t, os.WriteFile(filepath.Join(procRoot, "1234", "maps"),
+						[]byte("7f0000000000-7f0000100000 r-xp 00000000 00:3a 1 /usr/local/cuda-13.4/compat/libcuda.so.615.05.01\n"), 0o600))
+					origProc := hostProcPath
+					hostProcPath = procRoot
+					t.Cleanup(func() { hostProcPath = origProc })
+				}
 				destination, err := nsmount.ResolveArtifactPath(cfg.Storage.BasePath, req.ContentUID, req.ContainerName)
 				require.NoError(t, err)
 				ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
@@ -302,7 +315,7 @@ func TestCheckpointPreparationFailure(t *testing.T) {
 					func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 						state := &types.CheckpointContainerSnapshot{PID: -1, RootFS: workingDirectory}
 						if format == "custom-storage" {
-							state.CUDAHostPIDs = []int{-1}
+							state.CUDAHostPIDs = []int{1234}
 							state.CUDANSPIDs = []int{12}
 							state.GPUs = compat.GPUInfo{Devices: []compat.GPUDevice{{UUID: "GPU-source"}}}
 						}
@@ -723,4 +736,276 @@ func TestCheckpointKeepsStagingWhenTheCommitCannotDial(t *testing.T) {
 		phases = append(phases, phase)
 	}
 	assert.Equal(t, []string{"prepare"}, phases, "a dump the broker never heard about must not be released")
+}
+
+// TestCheckpointCustomStorageOptInIsolation proves that CustomStorage is
+// strictly per-Pod opt-in:
+//   - Without opt-in, a GPU Pod on a CustomStorage-capable node stays on the
+//     driver-managed path (PrepareStagedCheckpoint, nil GPU execution,
+//     manifest.CUDA.CustomStorage == false), identical to a node without
+//     CustomStorage.
+//   - With opt-in, a node lacking CustomStorage fails before touching the Pod.
+//   - With opt-in, a CUDA process mapping a < 615 libcuda.so fails before
+//     dialing PageBroker with ErrCustomStorageDriverMismatch.
+//   - With opt-in and a >= 615 libcuda.so in /proc/<pid>/maps, checkpoint uses
+//     PageBroker CustomStorage and records the verified driver path.
+func TestCheckpointCustomStorageOptInIsolation(t *testing.T) {
+	t.Run("non-opt-in GPU pod stays on driver-managed path even when CustomStorageAvailable is true", func(t *testing.T) {
+		workingDirectory := t.TempDir()
+		t.Chdir(workingDirectory)
+		// Give PID 777 a host 595 libcuda.so mapping (which would fail CustomStorage
+		// UMD verification if CustomStorage were wrongly entered).
+		procRoot := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "777"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(procRoot, "777", "maps"),
+			[]byte("7f0000000000-7f0000100000 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libcuda.so.595.91.07\n"), 0o600))
+		origProc := hostProcPath
+		hostProcPath = procRoot
+		t.Cleanup(func() { hostProcPath = origProc })
+
+		listener := listenPageBroker(t)
+		imageDirectory := t.TempDir()
+		cfg := &types.AgentConfig{
+			Storage:                types.StorageSpec{BasePath: t.TempDir()},
+			PageBroker:             types.PageBrokerSpec{ControlSocketPath: listener.Addr().String()},
+			CustomStorageAvailable: true,
+		}
+		req := CheckpointRequest{
+			ContentUID:             "content-uid",
+			ContainerName:          "main",
+			CustomStorageRequested: false,
+			CustomStorageLibDir:    "/opt/cuda-compat",
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
+		defer cancel()
+
+		var sawStaged, sawDirect bool
+		served := make(chan error, 1)
+		go func() {
+			for i := 0; i < 2; i++ {
+				connection, err := listener.Accept()
+				if err != nil {
+					served <- err
+					return
+				}
+				request, err := readPageBrokerTestRequest(connection)
+				if err != nil {
+					_ = connection.Close()
+					served <- err
+					return
+				}
+				response := &pagebroker.Response{}
+				switch {
+				case request.GetPrepareStagedCheckpoint() != nil:
+					sawStaged = true
+					response.Result = &pagebroker.Response_StagedCheckpointDirectory{
+						StagedCheckpointDirectory: &pagebroker.StagedCheckpointDirectory{ImageDirectory: &imageDirectory},
+					}
+				case request.GetPrepareDirectCheckpoint() != nil:
+					sawDirect = true
+					response.Result = &pagebroker.Response_Failure{Failure: &pagebroker.Failure{
+						Code: pagebroker.Failure_INVALID_REQUEST.Enum(), Message: proto.String("unexpected direct GPU prepare"),
+					}}
+				case request.GetCommit() != nil:
+					response.Result = &pagebroker.Response_CommitComplete{CommitComplete: &pagebroker.CommitComplete{}}
+				default:
+					_ = connection.Close()
+					served <- fmt.Errorf("unexpected request: %v", request)
+					return
+				}
+				err = replyPageBrokerTest(connection, request, response)
+				_ = connection.Close()
+				if err != nil {
+					served <- err
+					return
+				}
+			}
+			served <- nil
+		}()
+
+		var capturedManifest *types.CheckpointManifest
+		var capturedGPU *pagebroker.CustomStorageExecution
+		originalCapture := captureCheckpointFunc
+		t.Cleanup(func() { captureCheckpointFunc = originalCapture })
+		captureCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, data *types.CheckpointManifest,
+			_ *types.CheckpointContainerSnapshot, _ string, _ string, _ logr.Logger, gpu *pagebroker.CustomStorageExecution,
+		) (*checkpointPhaseTimings, error) {
+			capturedManifest = data
+			capturedGPU = gpu
+			return &checkpointPhaseTimings{}, nil
+		}
+
+		// Provide a dummy job file in the fake rootfs so StageJobFile passes on the
+		// driver-managed path (which only runs when usePageBrokerGPU is false).
+		rootFS := t.TempDir()
+		_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
+			func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+				return &types.CheckpointContainerSnapshot{
+					PID:          777,
+					RootFS:       rootFS,
+					CUDAHostPIDs: []int{777},
+					CUDANSPIDs:   []int{1},
+					GPUs:         compat.GPUInfo{Devices: []compat.GPUDevice{{UUID: "GPU-source"}}},
+				}, 0, nil
+			})
+		require.NoError(t, err)
+		waitPageBrokerTest(t, served)
+
+		assert.True(t, sawStaged, "non-opt-in Pod must use PrepareStagedCheckpoint")
+		assert.False(t, sawDirect, "non-opt-in Pod must never use PrepareDirectCheckpoint")
+		assert.Nil(t, capturedGPU, "non-opt-in Pod must not pass a PageBroker GPU execution")
+		require.NotNil(t, capturedManifest)
+		assert.False(t, capturedManifest.CUDA.CustomStorage)
+		assert.Empty(t, capturedManifest.CUDA.CustomStorageDriverPaths)
+	})
+
+	t.Run("opt-in on node without CustomStorage fails before inspection or PageBroker", func(t *testing.T) {
+		cfg := &types.AgentConfig{
+			Storage:                types.StorageSpec{BasePath: t.TempDir()},
+			PageBroker:             types.PageBrokerSpec{ControlSocketPath: filepath.Join(t.TempDir(), "unused.sock")},
+			CustomStorageAvailable: false,
+		}
+		inspected := false
+		_, err := checkpoint(context.Background(), nil, logr.Discard(), CheckpointRequest{
+			ContentUID:             "content-uid",
+			ContainerName:          "main",
+			CustomStorageRequested: true,
+		}, cfg, func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+			inspected = true
+			return &types.CheckpointContainerSnapshot{}, 0, nil
+		})
+		require.ErrorIs(t, err, ErrCustomStorageUnavailable)
+		assert.False(t, inspected)
+	})
+
+	t.Run("opt-in with host 595 UMD fails before dialing PageBroker", func(t *testing.T) {
+		procRoot := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "5950"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(procRoot, "5950", "maps"),
+			[]byte("7f0000000000-7f0000100000 r-xp 00000000 08:01 1 /usr/lib/x86_64-linux-gnu/libcuda.so.595.91.07\n"), 0o600))
+		origProc := hostProcPath
+		hostProcPath = procRoot
+		t.Cleanup(func() { hostProcPath = origProc })
+
+		cfg := &types.AgentConfig{
+			Storage:                types.StorageSpec{BasePath: t.TempDir()},
+			PageBroker:             types.PageBrokerSpec{ControlSocketPath: filepath.Join(t.TempDir(), "never-dialed.sock")},
+			CustomStorageAvailable: true,
+		}
+		_, err := checkpoint(context.Background(), nil, logr.Discard(), CheckpointRequest{
+			ContentUID:             "content-uid",
+			ContainerName:          "main",
+			CustomStorageRequested: true,
+		}, cfg, func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+			return &types.CheckpointContainerSnapshot{
+				PID:          5950,
+				RootFS:       t.TempDir(),
+				CUDAHostPIDs: []int{5950},
+				CUDANSPIDs:   []int{1},
+				GPUs:         compat.GPUInfo{Devices: []compat.GPUDevice{{UUID: "GPU-source"}}},
+			}, 0, nil
+		})
+		require.ErrorIs(t, err, cuda.ErrCustomStorageDriverMismatch)
+		assert.ErrorContains(t, err, "595")
+		_, needsRecovery := SuspendedSourceOf(err)
+		assert.False(t, needsRecovery, "UMD mismatch must fail before locking or suspending the source")
+	})
+
+	t.Run("opt-in with 615 UMD uses PageBroker CustomStorage and records driver path", func(t *testing.T) {
+		workingDirectory := t.TempDir()
+		t.Chdir(workingDirectory)
+		const compatPath = "/usr/local/cuda-13.4/compat/libcuda.so.615.05.01"
+		procRoot := t.TempDir()
+		require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "6150"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(procRoot, "6150", "maps"),
+			[]byte("7f0000000000-7f0000100000 r-xp 00000000 00:3a 1 "+compatPath+"\n"), 0o600))
+		origProc := hostProcPath
+		hostProcPath = procRoot
+		t.Cleanup(func() { hostProcPath = origProc })
+
+		listener := listenPageBroker(t)
+		imageDirectory := t.TempDir()
+		cfg := &types.AgentConfig{
+			Storage:                types.StorageSpec{BasePath: t.TempDir()},
+			PageBroker:             types.PageBrokerSpec{ControlSocketPath: listener.Addr().String()},
+			CustomStorageAvailable: true,
+		}
+		req := CheckpointRequest{
+			ContentUID:             "content-uid",
+			ContainerName:          "main",
+			CustomStorageRequested: true,
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), pageBrokerTestTimeout)
+		defer cancel()
+
+		var sawDirect bool
+		served := make(chan error, 1)
+		go func() {
+			for i := 0; i < 2; i++ {
+				connection, err := listener.Accept()
+				if err != nil {
+					served <- err
+					return
+				}
+				request, err := readPageBrokerTestRequest(connection)
+				if err != nil {
+					_ = connection.Close()
+					served <- err
+					return
+				}
+				response := &pagebroker.Response{}
+				switch {
+				case request.GetPrepareDirectCheckpoint() != nil:
+					sawDirect = true
+					response.Result = &pagebroker.Response_DirectCheckpointDirectory{
+						DirectCheckpointDirectory: &pagebroker.DirectCheckpointDirectory{ImageDirectory: &imageDirectory},
+					}
+				case request.GetCommit() != nil:
+					response.Result = &pagebroker.Response_CommitComplete{CommitComplete: &pagebroker.CommitComplete{}}
+				default:
+					_ = connection.Close()
+					served <- fmt.Errorf("unexpected request: %v", request)
+					return
+				}
+				err = replyPageBrokerTest(connection, request, response)
+				_ = connection.Close()
+				if err != nil {
+					served <- err
+					return
+				}
+			}
+			served <- nil
+		}()
+
+		var capturedManifest *types.CheckpointManifest
+		var capturedGPU *pagebroker.CustomStorageExecution
+		originalCapture := captureCheckpointFunc
+		t.Cleanup(func() { captureCheckpointFunc = originalCapture })
+		captureCheckpointFunc = func(_ context.Context, _ *criurpc.CriuOpts, _ *types.CRIUSettings, data *types.CheckpointManifest,
+			_ *types.CheckpointContainerSnapshot, _ string, _ string, _ logr.Logger, gpu *pagebroker.CustomStorageExecution,
+		) (*checkpointPhaseTimings, error) {
+			capturedManifest = data
+			capturedGPU = gpu
+			return &checkpointPhaseTimings{}, nil
+		}
+
+		_, err := checkpoint(ctx, nil, logr.Discard(), req, cfg,
+			func(context.Context, snapshotruntime.Runtime, logr.Logger, CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+				return &types.CheckpointContainerSnapshot{
+					PID:          6150,
+					RootFS:       t.TempDir(),
+					CUDAHostPIDs: []int{6150},
+					CUDANSPIDs:   []int{1},
+					GPUs:         compat.GPUInfo{Devices: []compat.GPUDevice{{UUID: "GPU-source"}}},
+				}, 0, nil
+			})
+		require.NoError(t, err)
+		waitPageBrokerTest(t, served)
+
+		assert.True(t, sawDirect, "opt-in 615 Pod must use PrepareDirectCheckpoint")
+		assert.NotNil(t, capturedGPU, "opt-in 615 Pod must receive a PageBroker GPU execution")
+		require.NotNil(t, capturedManifest)
+		assert.True(t, capturedManifest.CUDA.CustomStorage)
+		assert.Equal(t, []string{compatPath}, capturedManifest.CUDA.CustomStorageDriverPaths)
+	})
 }

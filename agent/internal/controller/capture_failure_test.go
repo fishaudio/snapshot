@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/cuda"
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/pagebroker"
 )
@@ -34,6 +35,8 @@ func TestClassifyCaptureFailure(t *testing.T) {
 		{"the wrong store never succeeds", pagebroker.NewFailureError(pagebroker.Failure_STORE_MISMATCH, ""), reasonBrokerRejected, false},
 		{"the staged data is gone", pagebroker.NewFailureError(pagebroker.Failure_TRANSACTION_NOT_FOUND, ""), reasonStagedDataLost, false},
 		{"the transaction expired", pagebroker.NewFailureError(pagebroker.Failure_TRANSACTION_EXPIRED, ""), reasonStagedDataLost, false},
+		{"custom storage driver mismatch is terminal", fmt.Errorf("checkpoint: %w", cuda.ErrCustomStorageDriverMismatch), reasonCustomStorageDriverMismatch, false},
+		{"custom storage unavailable is terminal", fmt.Errorf("checkpoint: %w", executor.ErrCustomStorageUnavailable), reasonCustomStorageUnavailable, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := classifyCaptureFailure(tc.err)

@@ -39,6 +39,10 @@ var errCompressionUnsupported = errors.New("config.criu.compress is set, but thi
 	"it was built without LZ4, or the agent could not check it at startup (see the agent log). " +
 	"Turn config.criu.compress off, or deploy an agent image whose CRIU has LZ4")
 
+// ErrCustomStorageUnavailable refuses a checkpoint that opted into PageBroker
+// GPU CustomStorage on a node whose PageBroker does not support it.
+var ErrCustomStorageUnavailable = errors.New("custom storage was requested, but PageBroker CustomStorage is unavailable on this node")
+
 // cleanupFailure marks a failure from releasing a transaction, as opposed to the
 // capture failure it is reported alongside. The two travel joined, so without a
 // mark a classifier can only tell them apart by the order they were joined in.
@@ -129,6 +133,14 @@ type CheckpointRequest struct {
 	// CuInterposeRequested is the workload's explicit opt-in. Capture then fails unless
 	// every CUDA process loaded the shim. Without it, a loaded shim is still captured.
 	CuInterposeRequested bool
+	// CustomStorageRequested is the workload's explicit opt-in to PageBroker GPU
+	// CustomStorage. When false, capture always stays on the driver-managed path
+	// even when PageBroker advertises CustomStorage support.
+	CustomStorageRequested bool
+	// CustomStorageLibDir is an optional forward-compat library directory passed
+	// via LD_LIBRARY_PATH only to per-call cuda-checkpoint-helper probes when
+	// CustomStorageRequested is true. Never set globally on the agent process.
+	CustomStorageLibDir string
 }
 
 type checkpointPhaseTimings struct {
@@ -154,6 +166,9 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	// without saying so. Refuse before the source is touched.
 	if cfg.CRIU.Compress && !cfg.CRIUMemCompression {
 		return nil, failStep(StepConfigureCheckpoint, errCompressionUnsupported)
+	}
+	if req.CustomStorageRequested && !cfg.CustomStorageAvailable {
+		return nil, failStep(StepConfigureCheckpoint, ErrCustomStorageUnavailable)
 	}
 
 	bound := req.StoreID != ""
@@ -181,7 +196,20 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	if err != nil {
 		return nil, failStep(StepInspectSource, err)
 	}
-	usePageBrokerGPU := cfg.CustomStorageAvailable && len(state.CUDAHostPIDs) > 0
+	// CustomStorage is strictly per-Pod opt-in: a node whose PageBroker supports
+	// CustomStorage (for example via a 615+ forward-compat UMD) still runs
+	// non-opt-in Pods on the driver-managed path so host-UMD workloads keep
+	// working unchanged. Opted-in Pods must prove every CUDA process actually
+	// mapped a >= 615 libcuda.so before PageBroker touches them.
+	usePageBrokerGPU := false
+	if req.CustomStorageRequested {
+		driverPaths, err := cuda.VerifyCustomStorageDriver(hostProcPath, state.CUDAHostPIDs)
+		if err != nil {
+			return nil, failStep(StepInspectSource, err)
+		}
+		state.CustomStorageDriverPaths = driverPaths
+		usePageBrokerGPU = true
+	}
 	transactionID := uuid.NewString()
 	broker := pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}
 	committed := false
@@ -342,7 +370,17 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 
 	// Discover CUDA processes and GPU UUIDs
 	allPIDs := snapshotruntime.ProcessTreePIDs(pid)
-	cudaHostPIDs := cuda.FilterProcesses(ctx, allPIDs, log)
+	var cudaHostPIDs []int
+	if req.CustomStorageRequested {
+		cudaHostPIDs = cuda.FilterProcessesWithLibraryDir(ctx, allPIDs, req.CustomStorageLibDir, log)
+		if len(cudaHostPIDs) == 0 {
+			if err := cuda.FindIncompatibleCustomStorageDriver(hostProcPath, allPIDs); err != nil {
+				return nil, 0, err
+			}
+		}
+	} else {
+		cudaHostPIDs = cuda.FilterProcesses(ctx, allPIDs, log)
+	}
 	cudaNamespacePIDs := make([]int, 0, len(cudaHostPIDs))
 	for _, cudaHostPID := range cudaHostPIDs {
 		process, err := snapshotruntime.ReadProcessDetails(snapshotruntime.HostProcPath, cudaHostPID)
@@ -408,7 +446,7 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 // delivery mount. When a coordinator is in use, it also checks every participant
 // before capture becomes destructive.
 func inspectCuInterpose(ctx context.Context, state *types.CheckpointContainerSnapshot, requested bool) (*types.CuInterposeManifest, error) {
-	inspection, err := cuda.InspectCuInterposeLibraries(snapshotruntime.HostProcPath, state.CUDAHostPIDs, requested)
+	inspection, err := cuda.InspectCuInterposeLibraries(hostProcPath, state.CUDAHostPIDs, requested)
 	if err != nil {
 		return nil, err
 	}
@@ -481,6 +519,9 @@ func configureCheckpoint(
 	if len(state.CUDANSPIDs) > 0 {
 		m.CUDA = types.NewCUDAManifest(state.CUDANSPIDs, state.GPUs)
 		m.CUDA.CustomStorage = customStorage
+		if customStorage && len(state.CustomStorageDriverPaths) > 0 {
+			m.CUDA.CustomStorageDriverPaths = slices.Clone(state.CustomStorageDriverPaths)
+		}
 		m.CUDA.DevicePaths = state.GPUDevicePaths
 		if state.OCISpec != nil && state.OCISpec.Process != nil {
 			m.CUDA.NVIDIAVisibleDevices = cuda.VisibleDevicesValue(state.OCISpec.Process.Env)

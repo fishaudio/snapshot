@@ -1,0 +1,40 @@
+// SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+package podcontract
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestParseCustomStorageAnnotation(t *testing.T) {
+	if enabled, err := ParseCustomStorageAnnotation(nil); enabled || err != nil {
+		t.Fatalf("absent annotation = %v, %v", enabled, err)
+	}
+	if enabled, err := ParseCustomStorageAnnotation(map[string]string{}); enabled || err != nil {
+		t.Fatalf("empty annotations = %v, %v", enabled, err)
+	}
+	for _, tc := range []struct {
+		value string
+		want  bool
+	}{
+		{"enabled", true}, {" enabled ", true},
+		{"disabled", false}, {" disabled ", false},
+	} {
+		t.Run(tc.value, func(t *testing.T) {
+			annotations := map[string]string{CustomStorageAnnotation: tc.value}
+			got, err := ParseCustomStorageAnnotation(annotations)
+			if err != nil || got != tc.want {
+				t.Fatalf("ParseCustomStorageAnnotation(%q) = %v, %v, want %v", tc.value, got, err, tc.want)
+			}
+		})
+	}
+	for _, value := range []string{"", " ", "true", "false", "1", "0", "ENABLED", "DISABLED", "yes"} {
+		annotations := map[string]string{CustomStorageAnnotation: value}
+		_, err := ParseCustomStorageAnnotation(annotations)
+		if err == nil || !strings.Contains(err.Error(), CustomStorageAnnotation) {
+			t.Fatalf("invalid annotation %q should identify its key: %v", value, err)
+		}
+	}
+}
