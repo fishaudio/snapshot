@@ -10,7 +10,7 @@ own pull request checks (`.github/workflows/kamin-checks.yaml`). Nothing else
 differs from upstream. Every patch is meant to go upstream, the CRIU patches
 to CRIU; the fork exists until they are merged there.
 
-Status as of 2026-11-24.
+Status as of 2026-12-03.
 
 | # | Commit | Change | Upstream |
 |---|--------|--------|----------|
@@ -25,8 +25,8 @@ Status as of 2026-11-24.
 | 9 | `0ff9210b` | restore only into a container started with the snapshot's inputs (`nvidia.com/restore-match-inputs`, `RestoreInputsChanged`) | not covered; reason may collide with the restore-retry stack (#899, #902) |
 | 10 | `0fc5cb7c` | build CRIU with a patch that picks another link remap name when the name is taken, so containers of one Pod that share `/dev/shm` can be captured | CRIU: not covered; Snapshot: not covered |
 | 11 | `9b6dc90e` | give a source Pod to one capture at a time, so that its containers are captured in turn | not covered; same code as upstream main |
-| 12 | `f5a071b` | gate PageBroker GPU CustomStorage on per-Pod opt-in (`nvidia.com/snapshot-custom-storage`) and verified `libcuda.so` >= 615 | not covered |
-| 13 | `6bc195b` | skip MIG devices and MIG-enabled GPUs in PageBroker GPU engine setup | not covered |
+| 12 | `f5a071be`, `b8fdc6ec` | gate PageBroker GPU CustomStorage on per-Pod opt-in (`nvidia.com/snapshot-custom-storage`) and verified `libcuda.so` >= 615 | not covered |
+| 13 | `6bc195b5`, `3c2d0dad` | skip MIG devices and MIG-enabled or MIG-pending GPUs in PageBroker GPU engine setup (fail-closed) | not covered |
 
 None of the patches has an upstream issue or pull request yet.
 
@@ -854,24 +854,36 @@ Commit `9b6dc90e` `fix(agent): give a source pod to one capture at a time`.
 
 ## 12. Gate PageBroker GPU CustomStorage on per-Pod opt-in and UMD version
 
-Commit `f5a071b` `feat(agent): gate PageBroker GPU CustomStorage on per-pod opt-in and UMD version`.
+Commits `f5a071be` `feat(agent): gate PageBroker GPU CustomStorage on per-pod opt-in and UMD version`
+and `b8fdc6ec` `fix(agent): harden CustomStorage opt-in discovery, driver checks, and restore validation`.
 
 - **What**: PageBroker GPU CustomStorage is no longer switched on node-wide
   whenever `cfg.CustomStorageAvailable` is true. A source Pod must opt in with
   `nvidia.com/snapshot-custom-storage: enabled` (absent or `disabled` stays on
   the driver-managed path; other values fail fast with
   `CustomStorageMisconfigured` in preflight and `InvalidSpec` in
-  `SnapshotJobReconciler`). Opted-in Pods fail fast with
-  `CustomStorageUnavailable` when PageBroker does not support CustomStorage,
-  and before dialing PageBroker or locking the source, the agent scans
-  `/proc/<pid>/maps` of every CUDA process and requires every mapped
-  `libcuda.so` to carry a verifiable driver major version >= 615
-  (`CustomStorageDriverMismatch` otherwise). An optional
-  `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` agent environment variable scopes
+  `SnapshotJobReconciler`, matching `nvidia.com/snapshot-multi-gpu`). Opted-in
+  Pods fail fast with `CustomStorageUnavailable` when PageBroker does not
+  support CustomStorage. Before invoking `cuda-checkpoint-helper` or dialing
+  PageBroker, the agent scans `/proc/<pid>/maps` across all processes in the
+  container to reject any mapped `libcuda.so` older than 615 or unversioned
+  (`CustomStorageDriverMismatch`), then verifies every detected CUDA process
+  mapped a versioned `libcuda.so` >= 615. If no CUDA processes are detected for
+  an opted-in container (including when a 615+ `libcuda.so` is mapped while
+  `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` is unset), capture fails with
+  `CustomStorageNoCUDAProcesses` rather than `CustomStorageDriverMismatch`. An
+  optional `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` agent environment variable
+  (validated at startup as a single existing absolute directory) scopes
   forward-compat `LD_LIBRARY_PATH` to per-call `cuda-checkpoint-helper` probes
   for opted-in Pods without modifying the agent's global environment.
   CustomStorage manifests record the verified container-view driver paths so
-  restore fails fast if the destination container lacks them.
+  restore fails fast via `os.Stat` (rejecting missing files, dangling symlinks,
+  directories, and access errors) if the destination container lacks them.
+- **Chart scope**: `charts/snapshot` is intentionally unchanged in this patch
+  and does not add `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` or forward-compat volume
+  mounts yet; deployments enabling CustomStorage configure that environment
+  variable and read-only compat mount alongside the compat initContainer in
+  their deployment manifests or chart overrides.
 - **Why**: enabling a 615+ forward-compatibility user-mode driver in PageBroker
   on a host with an older kernel/user-mode driver (such as R595) previously
   switched every Pod on the node into PageBroker CustomStorage, causing
@@ -888,39 +900,57 @@ Commit `f5a071b` `feat(agent): gate PageBroker GPU CustomStorage on per-pod opt-
   `operator/internal/controller/snapshotjob_reconciler.go`, `CHANGELOG.md`.
 - **Tests**: `api/podcontract/custom_storage_test.go`,
   `agent/internal/cuda/custom_storage_test.go` (maps parsing, version floor,
-  unversioned/missing/mixed `libcuda.so`, per-call `LD_LIBRARY_PATH` scoping),
-  `agent/internal/executor/checkpoint_test.go` (`TestCheckpointCustomStorageOptInIsolation`,
-  proving non-opt-in Pods stay on `PrepareStagedCheckpoint` and driver-managed
-  capture even when `CustomStorageAvailable=true`),
-  `agent/internal/executor/restore_test.go`,
+  unversioned/missing/mixed `libcuda.so`, `ErrCustomStorageNoCUDAProcesses`,
+  per-call `LD_LIBRARY_PATH` scoping),
+  `agent/internal/executor/checkpoint_test.go` (`TestCheckpointCustomStorageOptInIsolation`
+  with real staged job-file verification, proving non-opt-in Pods stay on
+  `PrepareStagedCheckpoint` and driver-managed capture even when
+  `CustomStorageAvailable=true`; `TestInspectContainerCustomStorageHelperAndDriverGating`
+  injecting a fake helper binary into `inspectContainer` to prove `LIB_DIR`
+  isolation, pre-probe rejection of mixed 615/595 containers, and
+  `ErrCustomStorageNoCUDAProcesses` when `LIB_DIR` is unset),
+  `agent/internal/executor/restore_test.go` (including dangling symlink,
+  directory, and `ENOTDIR` rejections),
   `agent/internal/controller/{podsnapshotcontent,attempt,capture_failure}_test.go`,
-  `agent/internal/types/config_test.go`,
+  `agent/internal/types/config_test.go` (`TestAgentConfigValidateCustomStorageLibDir`),
   `operator/internal/controller/snapshotjob_reconciler_test.go`.
 - **Upstream**: not covered.
 - **Status**: fork only.
 
 ## 13. Skip MIG devices and MIG-enabled GPUs in PageBroker GPU engine setup
 
-Commit `6bc195b` `fix(pagebroker): skip MIG devices and MIG-enabled GPUs during GPU engine setup`.
+Commits `6bc195b5` `fix(pagebroker): skip MIG devices and MIG-enabled GPUs during GPU engine setup`
+and `3c2d0dad` `fix(pagebroker): make MIG filtering fail-closed, exclude pending MIG GPUs, and test NVML path`.
 
 - **What**: before constructing `Device` instances (`cuDevicePrimaryCtxRetain`)
   or sizing pinned transfer rings in `GpuEngineState`, PageBroker discovers the
   canonical UUIDs of non-MIG whole physical GPUs — first via dynamic NVML
-  (`libnvidia-ml.so.1`, calling `nvmlShutdown` before returning), falling back
-  to `/proc/driver/nvidia/gpus/*/information` and
-  `/proc/driver/nvidia/capabilities/gpu<minor>/mig/gi*`. Any CUDA-enumerated
-  device outside that allowlist (MIG slices and MIG-enabled parent GPUs) is
-  skipped without retaining a primary context, pinned-memory budgeting counts
-  only eligible whole GPUs, and all-MIG nodes cleanly leave CustomStorage
-  disabled.
+  (`libnvidia-ml.so.1`, calling `nvmlShutdown` before returning, requiring both
+  `current_mode` and `pending_mode` to be `NVML_DEVICE_MIG_DISABLE` or
+  `NVML_ERROR_NOT_SUPPORTED`), falling back to
+  `/proc/driver/nvidia/gpus/*/information` and
+  `/proc/driver/nvidia/capabilities/gpu<minor>/mig/gi*`. If neither source
+  yields an authoritative inventory, PageBroker fails closed and disables
+  CustomStorage instead of retaining unverified devices. `GpuEngineState`
+  routes enumerated devices through `FilterEligibleGpuIndices`, skipping any
+  device outside the allowlist (MIG slices, MIG-enabled parent GPUs, and GPUs
+  with MIG pending enablement) without retaining a primary context, budgets
+  pinned memory only for eligible whole GPUs, and cleanly disables
+  CustomStorage on all-MIG nodes. Inventory is sampled once at startup, so stop
+  PageBroker before reconfiguring a whole GPU into MIG mode.
 - **Why**: on mixed nodes hosting both MIG slices and whole GPUs, PageBroker
   runs privileged with `NVIDIA_VISIBLE_DEVICES=all`. Retaining a primary
-  context on a MIG slice consumes slice memory and blocks MIG reconfiguration
-  even though Snapshot supports whole GPUs only.
-- **Files**: `agent/pagebroker/gpu/engine.{hpp,cpp}`, `CHANGELOG.md`.
-- **Tests**: `agent/pagebroker/gpu/engine_test.cpp` (`ProcfsMigFilterTest`,
-  `EngineValidation.AuthoritativeInventoryRejectsInvalidAndMigUuids`), built
-  and run by PageBroker's Dockerfile (`make test`).
+  context on a MIG slice or MIG-pending GPU consumes slice memory and blocks
+  MIG reconfiguration even though Snapshot supports whole GPUs only.
+- **Files**: `agent/pagebroker/gpu/{engine.hpp,engine.cpp,fake_nvml.cpp}`,
+  `agent/pagebroker/Makefile`, `CHANGELOG.md`.
+- **Tests**: `agent/pagebroker/gpu/engine_test.cpp` (`NvmlMigFilterTest.*`
+  backed by test-only `build/libfake_nvml.so` covering disabled, unsupported,
+  MIG-enabled, pending-MIG, handle/query failures, init/count errors, and
+  `nvmlShutdown` cleanup; `ProcfsMigFilterTest.*`;
+  `EngineValidation.AuthoritativeInventoryRejectsInvalidAndMigUuids`;
+  `EngineValidation.NonAuthoritativeInventoryFailsClosed`), built and run by
+  PageBroker's Dockerfile (`make test`).
 - **Upstream**: not covered.
 - **Status**: fork only.
 
