@@ -118,6 +118,27 @@ commit-level history for each release is on its
 
 ### Changed
 
+- PageBroker GPU CustomStorage is now opt-in per source Pod via the
+  `nvidia.com/snapshot-custom-storage: enabled` annotation (default disabled)
+  instead of switching every Pod on a CustomStorage-capable node. Pods without
+  the annotation (or with `disabled`) stay on the driver-managed checkpoint
+  path even when PageBroker runs with a 615+ user-mode driver. Pods with a
+  malformed `nvidia.com/snapshot-custom-storage` annotation fail fast
+  (`CustomStorageMisconfigured` / `InvalidSpec`). Opted-in Pods fail fast
+  before locking if PageBroker lacks CustomStorage or the configured
+  `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` is unavailable (`CustomStorageUnavailable`),
+  if any process in the container mapped a `libcuda.so` older than 615 or
+  unversioned (`CustomStorageDriverMismatch`), or if no CUDA processes were
+  detected (`CustomStorageNoCUDAProcesses`). An optional
+  `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` agent environment variable (validated at
+  startup for single absolute-path syntax and checked on disk only during
+  opt-in capture so a missing directory never blocks agent startup or
+  non-opt-in Pods) scopes forward-compat `LD_LIBRARY_PATH` to per-call
+  `cuda-checkpoint-helper` probes for opted-in Pods without modifying the
+  agent's global environment. CustomStorage manifests record verified driver
+  file paths and restore verifies them as regular files confined within the
+  destination container rootfs via
+  `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` before CRIU runs.
 - A restore that the compatibility checks refuse, or whose preflight fails,
   now ends its destination containers the way a failed restore does: the agent
   writes `restore-failed` and kills each one, so it starts without a restore at
@@ -235,6 +256,15 @@ commit-level history for each release is on its
 
 ### Fixed
 
+- PageBroker GPU CustomStorage initialization now skips MIG slices,
+  MIG-enabled parent GPUs, and GPUs with MIG mode pending enablement before
+  retaining primary contexts or sizing pinned transfer rings, failing closed
+  if non-MIG inventory cannot be verified via NVML or `/proc/driver/nvidia`.
+  On mixed nodes that run both MIG slices and whole GPUs, PageBroker
+  initializes only the non-MIG whole GPUs so MIG slices keep their memory free
+  and remain reconfigurable; on all-MIG nodes CustomStorage stays disabled
+  without holding any slice context. Inventory is sampled once at PageBroker
+  startup, so stop PageBroker before reconfiguring a whole GPU into MIG mode.
 - Several PodSnapshots of one Pod, such as the prefill and decode containers
   of a disaggregated serving unit, can be taken one after the other. The
   second capture no longer fails, and no longer kills the Pod's containers,

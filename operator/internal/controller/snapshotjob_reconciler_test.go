@@ -921,3 +921,34 @@ func TestSnapshotJobCuInterposeInvalidSource(t *testing.T) {
 		})
 	}
 }
+
+func TestSnapshotJobCustomStorageAnnotationValidation(t *testing.T) {
+	for _, value := range []string{"enabled", "disabled"} {
+		t.Run("valid/"+value, func(t *testing.T) {
+			sj := minimalSnapshotJob()
+			sj.Spec.PodTemplate.Annotations = map[string]string{podcontract.CustomStorageAnnotation: value}
+			r := makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj)
+			_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.NoError(t, err)
+			job := getSourceJob(t, r.Client, sj)
+			assert.Equal(t, value, job.Spec.Template.Annotations[podcontract.CustomStorageAnnotation])
+		})
+	}
+	for _, value := range []string{"", "true", "invalid"} {
+		t.Run("invalid/"+value, func(t *testing.T) {
+			sj := minimalSnapshotJob()
+			sj.Spec.PodTemplate.Annotations = map[string]string{podcontract.CustomStorageAnnotation: value}
+			r := makeSnapshotJobReconciler(snapshotJobReconcilerScheme(), sj)
+			_, err := r.Reconcile(context.Background(), reconcileRequest(sj))
+			require.NoError(t, err)
+			updated := &snapshotv1alpha1.SnapshotJob{}
+			require.NoError(t, r.Get(context.Background(), client.ObjectKeyFromObject(sj), updated))
+			condition := meta.FindStatusCondition(updated.Status.Conditions, snapshotv1alpha1.SnapshotJobConditionFailed)
+			require.NotNil(t, condition)
+			assert.Equal(t, metav1.ConditionTrue, condition.Status)
+			assert.Equal(t, snapshotv1alpha1.ReasonInvalidSpec, condition.Reason)
+			assert.Contains(t, condition.Message, podcontract.CustomStorageAnnotation)
+			assert.True(t, apierrors.IsNotFound(r.Get(context.Background(), client.ObjectKeyFromObject(sj), &batchv1.Job{})))
+		})
+	}
+}

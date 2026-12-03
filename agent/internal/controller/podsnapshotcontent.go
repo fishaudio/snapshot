@@ -48,6 +48,9 @@ type CheckpointParams struct {
 	StartedAt time.Time
 	// CuInterposeRequested is the source Pod's explicit opt-in, already preflighted.
 	CuInterposeRequested bool
+	// CustomStorageRequested is the source Pod's explicit opt-in to PageBroker
+	// GPU CustomStorage, already preflighted.
+	CustomStorageRequested bool
 	// StoreID binds this capture to a configured store; empty means legacy.
 	StoreID string
 }
@@ -166,6 +169,13 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if err != nil {
 		return w.setSnapshotContentFailed(ctx, content, "CuInterposeMisconfigured", err)
 	}
+	customStorageRequested, err := podcontract.ParseCustomStorageAnnotation(pod.Annotations)
+	if err != nil {
+		return w.setSnapshotContentFailed(ctx, content, "CustomStorageMisconfigured", err)
+	}
+	if customStorageRequested && !w.config.CustomStorageAvailable {
+		return w.setSnapshotContentFailed(ctx, content, reasonCustomStorageUnavailable, executor.ErrCustomStorageUnavailable)
+	}
 
 	// The source-pod informer keys on this label, so the patch is what makes pod status changes
 	// reach the queue instead of waiting for the resync. Failing it strands the work order.
@@ -204,7 +214,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	if err := w.checkStagingCapacity(ctx, containerPID); err != nil {
 		return w.setSnapshotContentFailed(ctx, content, reasonImageTooLarge, err)
 	}
-	return w.runCheckpoint(ctx, content, pod, containerName, containerID, containerPID, cuInterposeRequested, contentUID, artifactPath)
+	return w.runCheckpoint(ctx, content, pod, containerName, containerID, containerPID, cuInterposeRequested, customStorageRequested, contentUID, artifactPath)
 }
 
 // recoverCommittedArtifact promotes a legacy capture that committed before this reconcile — the
@@ -263,6 +273,7 @@ func (w *NodeController) runCheckpoint(
 	containerName, containerID string,
 	containerPID int,
 	cuInterposeRequested bool,
+	customStorageRequested bool,
 	contentUID string,
 	artifactPath string,
 ) error {
@@ -274,7 +285,7 @@ func (w *NodeController) runCheckpoint(
 	}
 
 	artifact, err := w.attemptCheckpoint(captureCtx, content, pod, containerName, containerID, containerPID,
-		cuInterposeRequested, contentUID, artifactPath)
+		cuInterposeRequested, customStorageRequested, contentUID, artifactPath)
 	if err != nil {
 		return w.markCheckpointFailed(ctx, content, classifyCaptureFailure(err).reason, err)
 	}
@@ -291,6 +302,7 @@ func (w *NodeController) attemptCheckpoint(
 	containerName, containerID string,
 	containerPID int,
 	cuInterposeRequested bool,
+	customStorageRequested bool,
 	contentUID string,
 	artifactPath string,
 ) (*pagebroker.PublishedArtifact, error) {
@@ -299,15 +311,16 @@ func (w *NodeController) attemptCheckpoint(
 		storeID = content.Spec.Storage.StoreID
 	}
 	params := CheckpointParams{
-		Pod:                  pod,
-		ContainerName:        containerName,
-		ContainerID:          containerID,
-		ContainerPID:         containerPID,
-		ContentUID:           contentUID,
-		HostPath:             artifactPath,
-		StartedAt:            time.Now(),
-		CuInterposeRequested: cuInterposeRequested,
-		StoreID:              storeID,
+		Pod:                    pod,
+		ContainerName:          containerName,
+		ContainerID:            containerID,
+		ContainerPID:           containerPID,
+		ContentUID:             contentUID,
+		HostPath:               artifactPath,
+		StartedAt:              time.Now(),
+		CuInterposeRequested:   cuInterposeRequested,
+		CustomStorageRequested: customStorageRequested,
+		StoreID:                storeID,
 	}
 	// Success is success even past the deadline: executorCheckpoint returns nil only after it has
 	// stat'd the committed artifact, and the dump has already killed the source. Failing it here
@@ -641,18 +654,20 @@ func (w *NodeController) executorCheckpoint(ctx context.Context, params Checkpoi
 	log := logr.FromContextOrDiscard(ctx)
 
 	req := executor.CheckpointRequest{
-		ContainerID:          params.ContainerID,
-		ContainerName:        params.ContainerName,
-		ContentUID:           params.ContentUID,
-		StartedAt:            params.StartedAt,
-		NodeName:             w.config.NodeName,
-		PodName:              params.Pod.Name,
-		PodNamespace:         params.Pod.Namespace,
-		PodIP:                params.Pod.Status.PodIP,
-		Pod:                  podEnvironment(params.Pod, params.ContainerName),
-		Clientset:            w.clientset,
-		CuInterposeRequested: params.CuInterposeRequested,
-		StoreID:              params.StoreID,
+		ContainerID:            params.ContainerID,
+		ContainerName:          params.ContainerName,
+		ContentUID:             params.ContentUID,
+		StartedAt:              params.StartedAt,
+		NodeName:               w.config.NodeName,
+		PodName:                params.Pod.Name,
+		PodNamespace:           params.Pod.Namespace,
+		PodIP:                  params.Pod.Status.PodIP,
+		Pod:                    podEnvironment(params.Pod, params.ContainerName),
+		Clientset:              w.clientset,
+		CuInterposeRequested:   params.CuInterposeRequested,
+		CustomStorageRequested: params.CustomStorageRequested,
+		CustomStorageLibDir:    w.config.CustomStorageLibDir,
+		StoreID:                params.StoreID,
 	}
 	artifact, err := executor.Checkpoint(ctx, w.runtime, log, req, w.config)
 	if err != nil {

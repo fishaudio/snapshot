@@ -4,8 +4,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <span>
 #include <string>
 #include <vector>
@@ -39,6 +41,36 @@ void ValidateParticipants(std::span<const uint32_t> captured_pids, std::span<con
 // come first so their transfers can overlap the setup of participants without
 // data. Each group keeps its input order.
 std::vector<size_t> RestoreSetupOrder(std::span<const size_t> extent_counts);
+
+// Non-MIG whole physical GPUs discovered on the host before CUDA retains
+// primary contexts. When authoritative is true, PageBroker initializes only
+// devices whose canonical UUID appears in whole_gpu_uuids, skipping MIG slices,
+// MIG-enabled parent GPUs, and GPUs with MIG mode pending enablement. When
+// authoritative is false, PageBroker fails closed and disables CustomStorage.
+struct WholeGpuInventory {
+  bool authoritative = false;
+  std::set<std::string> whole_gpu_uuids;
+};
+
+// Query NVML once (and shut it down immediately) to obtain the canonical UUIDs
+// of physical GPUs with MIG both currently disabled and not pending enablement.
+// Returns a non-authoritative inventory if library_path cannot be loaded or
+// initialized.
+WholeGpuInventory QueryNvmlWholeGpus(const char* library_path = "libnvidia-ml.so.1");
+
+// Read non-MIG physical GPU UUIDs from an NVIDIA driver procfs tree
+// (normally "/proc/driver/nvidia"). Physical GPUs with active MIG GPU
+// instances under capabilities/gpu<minor>/mig/gi* are excluded.
+WholeGpuInventory ReadProcfsWholeGpus(const std::filesystem::path& nvidia_proc_root);
+
+// Report whether a CUDA device with the given canonical UUID should be
+// initialized by PageBroker.
+bool IsEligibleWholeGpu(const std::string& canonical_uuid, const WholeGpuInventory& inventory);
+
+// Filter enumerated CUDA device UUIDs to non-MIG whole GPUs, returning the
+// indices of eligible devices in their original order.
+std::vector<size_t> FilterEligibleGpuIndices(std::span<const std::string> device_uuids,
+                                             const WholeGpuInventory& inventory);
 
 struct EngineOptions {
   size_t buffer_count = 32;

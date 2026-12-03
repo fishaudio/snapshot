@@ -84,9 +84,12 @@ build/cancellation-test: tests/cancellation_test.cpp cancellation.hpp fatal_clea
 build/gpu-cuda-driver.o: gpu/cuda_driver.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
+build/libfake_nvml.so: gpu/fake_nvml.cpp | build
+	$(CXX) $(CXXFLAGS) -shared -fPIC $< -o $@
+
 # These tests use real files and validate the engine without initializing CUDA.
-build/gpu-engine-test: generate transfer/engine/transfer_engine.cpp gpu/engine_test.cpp gpu/engine.cpp gpu/engine.hpp gpu/checkpoint.cpp gpu/checkpoint.hpp gpu/transfer.cpp gpu/transfer.hpp gpu/storage_manifest.cpp gpu/storage_manifest.hpp gpu/cuda_driver.cpp gpu/errors.hpp $(COMMON_SOURCES) $(IO_SOURCES) io_engine.hpp file_descriptor.hpp cancellation.hpp | build
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) gpu/engine_test.cpp gpu/engine.cpp gpu/checkpoint.cpp \
+build/gpu-engine-test: generate build/libfake_nvml.so transfer/engine/transfer_engine.cpp gpu/engine_test.cpp gpu/engine.cpp gpu/engine.hpp gpu/checkpoint.cpp gpu/checkpoint.hpp gpu/transfer.cpp gpu/transfer.hpp gpu/storage_manifest.cpp gpu/storage_manifest.hpp gpu/cuda_driver.cpp gpu/errors.hpp $(COMMON_SOURCES) $(IO_SOURCES) io_engine.hpp file_descriptor.hpp cancellation.hpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -DPAGEBROKER_FAKE_NVML_PATH='"$(abspath build/libfake_nvml.so)"' gpu/engine_test.cpp gpu/engine.cpp gpu/checkpoint.cpp \
 		gpu/transfer.cpp gpu/storage_manifest.cpp gpu/cuda_driver.cpp $(COMMON_SOURCES) $(IO_SOURCES) transfer/engine/transfer_engine.cpp v1/pagebroker.pb.cc \
 		$(GTEST_FLAGS) -lprotobuf $(NIXL_FLAGS) $(TRANSFER_FLAGS) -ldl -o $@
 

@@ -102,6 +102,77 @@ func TestReconcileCapture_CuInterposeOptInReachesCapture(t *testing.T) {
 
 	require.True(t, fc.wasCalled())
 	assert.True(t, fc.lastParams().CuInterposeRequested)
+	assert.False(t, fc.lastParams().CustomStorageRequested)
+}
+
+func TestReconcileCapture_CustomStorageAnnotationPreflight(t *testing.T) {
+	t.Run("malformed annotation fails without waiting for readiness", func(t *testing.T) {
+		content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+		pod := makeSourcePod()
+		pod.Annotations = map[string]string{podcontract.CustomStorageAnnotation: "yes"}
+		pod.Status.ContainerStatuses[0].Ready = false
+		fc := &fakeCheckpointer{}
+		w := makeNodeController(t, fc, content, pod)
+		w.config.CustomStorageAvailable = true
+
+		require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+		assert.False(t, fc.wasCalled())
+		cond := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+		require.NotNil(t, cond)
+		assert.Equal(t, "CustomStorageMisconfigured", cond.Reason)
+	})
+
+	t.Run("enabled when node lacks CustomStorage fails fast", func(t *testing.T) {
+		content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+		pod := makeSourcePod()
+		pod.Annotations = map[string]string{podcontract.CustomStorageAnnotation: "enabled"}
+		pod.Status.ContainerStatuses[0].Ready = false
+		fc := &fakeCheckpointer{}
+		w := makeNodeController(t, fc, content, pod)
+		w.config.CustomStorageAvailable = false
+
+		require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+		assert.False(t, fc.wasCalled())
+		cond := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
+		require.NotNil(t, cond)
+		assert.Equal(t, reasonCustomStorageUnavailable, cond.Reason)
+	})
+
+	t.Run("enabled when node supports CustomStorage reaches capture", func(t *testing.T) {
+		content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+		pod := makeSourcePod()
+		pod.Annotations = map[string]string{podcontract.CustomStorageAnnotation: "enabled"}
+		fc := &fakeCheckpointer{}
+		w := makeNodeController(t, fc, content, pod)
+		w.config.CustomStorageAvailable = true
+		w.runtime = &fakeRuntime{resolveContainerPID: 7}
+
+		require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+		require.True(t, fc.wasCalled())
+		assert.True(t, fc.lastParams().CustomStorageRequested)
+	})
+
+	t.Run("absent or disabled leaves CustomStorageRequested false even when node supports it", func(t *testing.T) {
+		for _, value := range []string{"", "disabled"} {
+			content := makeWorkOrder("podsnapshotcontent-abc", "node-a", "abc")
+			pod := makeSourcePod()
+			if value != "" {
+				pod.Annotations = map[string]string{podcontract.CustomStorageAnnotation: value}
+			}
+			fc := &fakeCheckpointer{}
+			w := makeNodeController(t, fc, content, pod)
+			w.config.CustomStorageAvailable = true
+			w.runtime = &fakeRuntime{resolveContainerPID: 7}
+
+			require.NoError(t, w.reconcileCapture(context.Background(), content.Name))
+
+			require.True(t, fc.wasCalled())
+			assert.False(t, fc.lastParams().CustomStorageRequested)
+		}
+	})
 }
 
 // fakeCheckpointer records calls behind the checkpointFn seam and returns a configured error.
@@ -845,7 +916,7 @@ func TestRunCheckpoint_WritesReady(t *testing.T) {
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
 	artifactPath := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
 
-	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, string(content.UID), artifactPath))
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, false, string(content.UID), artifactPath))
 
 	assert.True(t, fc.wasCalled())
 	require.NotNil(t, meta.FindStatusCondition(
@@ -862,7 +933,7 @@ func TestRunCheckpoint_WritesFailedOnError(t *testing.T) {
 	artifactPath := filepath.Join(w.config.Storage.BasePath, "artifacts", string(content.UID), "containers", "main")
 
 	// A recorded failure is a settled outcome, so the queue is told not to retry it.
-	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, string(content.UID), artifactPath))
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, false, string(content.UID), artifactPath))
 
 	got := getContent(t, w, content.Name)
 	cond := meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
@@ -1130,7 +1201,7 @@ func TestRunCheckpoint_TimeoutFailsTheWorkOrder(t *testing.T) {
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
 
-	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, string(content.UID), t.TempDir()))
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, false, string(content.UID), t.TempDir()))
 
 	cond := meta.FindStatusCondition(getContent(t, w, content.Name).Status.Conditions, snapshotv1alpha1.PodSnapshotConditionFailed)
 	require.NotNil(t, cond, "a timed-out dump must reach a terminal status")
@@ -1150,7 +1221,7 @@ func TestRunCheckpoint_OverrunButSuccessfulDumpIsStillReady(t *testing.T) {
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "worker-0", Namespace: "inference", UID: types.UID("pod-uid")}}
 
-	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, string(content.UID), t.TempDir()))
+	require.NoError(t, w.runCheckpoint(context.Background(), content, pod, "main", "abc123", 7, false, false, string(content.UID), t.TempDir()))
 
 	got := getContent(t, w, content.Name)
 	assert.NotNil(t, meta.FindStatusCondition(got.Status.Conditions, snapshotv1alpha1.PodSnapshotConditionReady),

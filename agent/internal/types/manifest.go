@@ -196,6 +196,11 @@ type CUDAManifest struct {
 	// and artifacts written before this field exists still restore.
 	SourceGPUs          []GPUManifest `yaml:"sourceGpus,omitempty"`
 	SourceDriverVersion string        `yaml:"sourceDriverVersion,omitempty"`
+
+	// CustomStorageDriverPaths records the verified container-view libcuda.so
+	// file paths (>= 615) mapped by source CUDA processes when CustomStorage
+	// was used, so restore can fail fast if the destination lacks them.
+	CustomStorageDriverPaths []string `yaml:"customStorageDriverPaths,omitempty"`
 }
 
 // GPUManifest is one GPU the checkpointed process could see.

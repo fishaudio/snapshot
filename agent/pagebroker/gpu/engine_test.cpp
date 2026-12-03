@@ -15,7 +15,9 @@
 #include <cerrno>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
+#include <iterator>
 #include <latch>
 #include <thread>
 #include <system_error>
@@ -194,6 +196,222 @@ TEST_F(ArtifactTest, DuplicateRetainsDirectoryAfterOriginalCloses)
   EXPECT_EQ(errno, EBADF);
   EXPECT_THROW(FileDescriptor::Duplicate(-1), std::system_error);
 }
+
+class ProcfsMigFilterTest : public ::testing::Test {
+protected:
+  void SetUp() override
+  {
+    char directory[] = "/tmp/pagebroker-procfs-XXXXXX";
+    ASSERT_NE(mkdtemp(directory), nullptr);
+    root_ = directory;
+  }
+
+  void TearDown() override
+  {
+    std::error_code error;
+    fs::remove_all(root_, error);
+    EXPECT_FALSE(error);
+  }
+
+  void AddGpu(const std::string& bus_id, const std::string& uuid, int minor)
+  {
+    const auto dir = root_ / "gpus" / bus_id;
+    fs::create_directories(dir);
+    std::ofstream info(dir / "information");
+    info << "Model: \t\t Test GPU\n"
+         << "GPU UUID: \t " << uuid << "\n"
+         << "Device Minor: \t " << minor << "\n";
+    ASSERT_TRUE(info.good());
+  }
+
+  void AddMigCapability(int minor, const std::string& entry_name, bool as_dir = true)
+  {
+    const auto mig_dir = root_ / "capabilities" / ("gpu" + std::to_string(minor)) / "mig";
+    fs::create_directories(mig_dir);
+    if (as_dir) {
+      fs::create_directories(mig_dir / entry_name);
+    } else {
+      std::ofstream file(mig_dir / entry_name);
+      file << "DeviceFileMinor: 1\n";
+      ASSERT_TRUE(file.good());
+    }
+  }
+
+  fs::path root_;
+};
+
+TEST_F(ProcfsMigFilterTest, MissingProcfsIsNotAuthoritativeAndFailsClosed)
+{
+  const auto inventory = ReadProcfsWholeGpus(root_ / "nonexistent");
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  const std::vector<std::string> enumerated{kDevice};
+  EXPECT_TRUE(FilterEligibleGpuIndices(enumerated, inventory).empty());
+}
+
+TEST_F(ProcfsMigFilterTest, MixedMigNodeKeepsOnlyNonMigWholeGpus)
+{
+  const std::string mig_parent_0 = "GPU-11111111-1111-1111-1111-111111111111";
+  const std::string mig_parent_1 = "GPU-22222222-2222-2222-2222-222222222222";
+  const std::string whole_gpu_2 = "GPU-33333333-3333-3333-3333-333333333333";
+  const std::string whole_gpu_3 = "GPU-44444444-aaaa-bbbb-cccc-444444444444";
+  // A MIG slice's 16-byte UUID formatted with the "GPU-" prefix by DeviceUUID().
+  const std::string mig_slice_formatted = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+  AddGpu("0000:10:00.0", mig_parent_0, 0);
+  AddMigCapability(0, "config", false);
+  AddMigCapability(0, "gi0", true);
+
+  AddGpu("0000:20:00.0", mig_parent_1, 1);
+  AddMigCapability(1, "gi1", true);
+
+  // Whole GPUs may still have non-instance mig/config and mig/monitor files.
+  AddGpu("0000:30:00.0", "GPU-33333333-3333-3333-3333-333333333333", 2);
+  AddMigCapability(2, "config", false);
+  AddMigCapability(2, "monitor", false);
+
+  // Uppercase hex UUIDs must canonicalize to match DeviceUUID().
+  AddGpu("0000:40:00.0", "GPU-44444444-AAAA-BBBB-CCCC-444444444444", 3);
+
+  const auto inventory = ReadProcfsWholeGpus(root_);
+  ASSERT_TRUE(inventory.authoritative);
+  EXPECT_EQ(inventory.whole_gpu_uuids, (std::set<std::string>{whole_gpu_2, whole_gpu_3}));
+
+  // Simulate CUDA enumerating 1 MIG slice + 2 whole GPUs (and even a MIG parent).
+  const std::vector<std::string> enumerated{mig_slice_formatted, mig_parent_0, whole_gpu_2, whole_gpu_3};
+  EXPECT_EQ(FilterEligibleGpuIndices(enumerated, inventory), (std::vector<size_t>{2, 3}));
+  EXPECT_FALSE(IsEligibleWholeGpu(mig_slice_formatted, inventory));
+  EXPECT_FALSE(IsEligibleWholeGpu(mig_parent_0, inventory));
+  EXPECT_FALSE(IsEligibleWholeGpu(mig_parent_1, inventory));
+  EXPECT_TRUE(IsEligibleWholeGpu(whole_gpu_2, inventory));
+  EXPECT_TRUE(IsEligibleWholeGpu(whole_gpu_3, inventory));
+}
+
+TEST_F(ProcfsMigFilterTest, AllMigNodeLeavesNoEligibleDevices)
+{
+  const std::string mig_parent = "GPU-11111111-1111-1111-1111-111111111111";
+  const std::string mig_slice = "GPU-99999999-9999-9999-9999-999999999999";
+  AddGpu("0000:10:00.0", mig_parent, 0);
+  AddMigCapability(0, "gi0", true);
+
+  const auto inventory = ReadProcfsWholeGpus(root_);
+  ASSERT_TRUE(inventory.authoritative);
+  EXPECT_TRUE(inventory.whole_gpu_uuids.empty());
+  const std::vector<std::string> enumerated{mig_slice};
+  EXPECT_TRUE(FilterEligibleGpuIndices(enumerated, inventory).empty());
+}
+
+TEST(EngineValidation, AuthoritativeInventoryRejectsInvalidAndMigUuids)
+{
+  WholeGpuInventory inventory;
+  inventory.authoritative = true;
+  inventory.whole_gpu_uuids.insert(kDevice);
+
+  EXPECT_TRUE(IsEligibleWholeGpu(kDevice, inventory));
+  EXPECT_TRUE(IsEligibleWholeGpu("GPU-00112233-4455-6677-8899-AABBCCDDEEFF", inventory));
+  EXPECT_FALSE(IsEligibleWholeGpu("MIG-00112233-4455-6677-8899-aabbccddeeff", inventory));
+  EXPECT_FALSE(IsEligibleWholeGpu("GPU-ffffffff-ffff-ffff-ffff-ffffffffffff", inventory));
+}
+
+TEST(EngineValidation, NonAuthoritativeInventoryFailsClosed)
+{
+  const WholeGpuInventory inventory{};
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  const std::vector<std::string> enumerated{kDevice};
+  EXPECT_TRUE(FilterEligibleGpuIndices(enumerated, inventory).empty());
+}
+
+#ifdef PAGEBROKER_FAKE_NVML_PATH
+class NvmlMigFilterTest : public ::testing::Test {
+protected:
+  void SetUp() override
+  {
+    char directory[] = "/tmp/pagebroker-nvml-XXXXXX";
+    ASSERT_NE(mkdtemp(directory), nullptr);
+    root_ = directory;
+    shutdown_log_ = root_ / "shutdown.log";
+    ASSERT_EQ(setenv("FAKE_NVML_SHUTDOWN_LOG", shutdown_log_.c_str(), 1), 0);
+  }
+
+  void TearDown() override
+  {
+    unsetenv("FAKE_NVML_MODE");
+    unsetenv("FAKE_NVML_SHUTDOWN_LOG");
+    std::error_code error;
+    fs::remove_all(root_, error);
+    EXPECT_FALSE(error);
+  }
+
+  std::string ReadShutdownLog() const
+  {
+    std::ifstream in(shutdown_log_);
+    if (!in) {
+      return {};
+    }
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+  }
+
+  fs::path root_;
+  fs::path shutdown_log_;
+};
+
+TEST_F(NvmlMigFilterTest, MixedModesPendingAndQueryFailures)
+{
+  ASSERT_EQ(setenv("FAKE_NVML_MODE", "mixed", 1), 0);
+  const auto inventory = QueryNvmlWholeGpus(PAGEBROKER_FAKE_NVML_PATH);
+  ASSERT_TRUE(inventory.authoritative);
+
+  const std::string whole_disabled = "GPU-11111111-1111-1111-1111-111111111111";
+  const std::string whole_unsupported = "GPU-22222222-2222-2222-2222-222222222222";
+  const std::string mig_enabled = "GPU-33333333-3333-3333-3333-333333333333";
+  const std::string mig_pending = "GPU-44444444-4444-4444-4444-444444444444";
+  const std::string mig_query_err = "GPU-55555555-5555-5555-5555-555555555555";
+  const std::string mig_slice_formatted = "GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+
+  EXPECT_EQ(inventory.whole_gpu_uuids, (std::set<std::string>{whole_disabled, whole_unsupported}));
+  EXPECT_EQ(ReadShutdownLog(), "shutdown\n");
+
+  const std::vector<std::string> enumerated{
+      mig_slice_formatted, whole_disabled, mig_enabled, mig_pending, mig_query_err, whole_unsupported};
+  EXPECT_EQ(FilterEligibleGpuIndices(enumerated, inventory), (std::vector<size_t>{1, 5}));
+}
+
+TEST_F(NvmlMigFilterTest, AllMigNodeReturnsAuthoritativeEmptyInventory)
+{
+  ASSERT_EQ(setenv("FAKE_NVML_MODE", "all_mig", 1), 0);
+  const auto inventory = QueryNvmlWholeGpus(PAGEBROKER_FAKE_NVML_PATH);
+  ASSERT_TRUE(inventory.authoritative);
+  EXPECT_TRUE(inventory.whole_gpu_uuids.empty());
+  EXPECT_EQ(ReadShutdownLog(), "shutdown\n");
+}
+
+TEST_F(NvmlMigFilterTest, InitFailureFailsClosedWithoutShutdown)
+{
+  ASSERT_EQ(setenv("FAKE_NVML_MODE", "init_fail", 1), 0);
+  const auto inventory = QueryNvmlWholeGpus(PAGEBROKER_FAKE_NVML_PATH);
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  EXPECT_TRUE(ReadShutdownLog().empty());
+}
+
+TEST_F(NvmlMigFilterTest, CountFailureShutsDownAndFailsClosed)
+{
+  ASSERT_EQ(setenv("FAKE_NVML_MODE", "count_fail", 1), 0);
+  const auto inventory = QueryNvmlWholeGpus(PAGEBROKER_FAKE_NVML_PATH);
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  EXPECT_EQ(ReadShutdownLog(), "shutdown\n");
+}
+
+TEST_F(NvmlMigFilterTest, MissingLibraryFailsClosed)
+{
+  const auto inventory = QueryNvmlWholeGpus("/nonexistent/libnvidia-ml.so.1");
+  EXPECT_FALSE(inventory.authoritative);
+  EXPECT_FALSE(IsEligibleWholeGpu(kDevice, inventory));
+  EXPECT_TRUE(ReadShutdownLog().empty());
+}
+#endif
 
 } // namespace
 } // namespace snapshot::pagebroker::gpu
