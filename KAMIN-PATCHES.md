@@ -4,7 +4,7 @@
 `v0.3.0` plus patches 1–6 below, one commit each, in this order, then one
 `ci(kamin)` commit (`.github/workflows/kamin-release.yaml`,
 `.github/kamin/package-chart.sh`) and this file, then patches 7 and 8 (with
-patch 8's joint race test), patches 9, 10 and 11. Patch 10 adds the changes
+patch 8's joint race test), patches 9, 10, 11, 12 and 13. Patch 10 adds the changes
 to CRIU that the agent image carries (`agent/criu-patches/`) and the fork's
 own pull request checks (`.github/workflows/kamin-checks.yaml`). Nothing else
 differs from upstream. Every patch is meant to go upstream, the CRIU patches
@@ -25,6 +25,8 @@ Status as of 2026-11-24.
 | 9 | `0ff9210b` | restore only into a container started with the snapshot's inputs (`nvidia.com/restore-match-inputs`, `RestoreInputsChanged`) | not covered; reason may collide with the restore-retry stack (#899, #902) |
 | 10 | `0fc5cb7c` | build CRIU with a patch that picks another link remap name when the name is taken, so containers of one Pod that share `/dev/shm` can be captured | CRIU: not covered; Snapshot: not covered |
 | 11 | `9b6dc90e` | give a source Pod to one capture at a time, so that its containers are captured in turn | not covered; same code as upstream main |
+| 12 | `f5a071b` | gate PageBroker GPU CustomStorage on per-Pod opt-in (`nvidia.com/snapshot-custom-storage`) and verified `libcuda.so` >= 615 | not covered |
+| 13 | `6bc195b` | skip MIG devices and MIG-enabled GPUs in PageBroker GPU engine setup | not covered |
 
 None of the patches has an upstream issue or pull request yet.
 
@@ -850,6 +852,78 @@ Commit `9b6dc90e` `fix(agent): give a source pod to one capture at a time`.
 - **Status**: fork only. A bug fix with no API change: easy to take upstream
   after patch 5.
 
+## 12. Gate PageBroker GPU CustomStorage on per-Pod opt-in and UMD version
+
+Commit `f5a071b` `feat(agent): gate PageBroker GPU CustomStorage on per-pod opt-in and UMD version`.
+
+- **What**: PageBroker GPU CustomStorage is no longer switched on node-wide
+  whenever `cfg.CustomStorageAvailable` is true. A source Pod must opt in with
+  `nvidia.com/snapshot-custom-storage: enabled` (absent or `disabled` stays on
+  the driver-managed path; other values fail fast with
+  `CustomStorageMisconfigured` in preflight and `InvalidSpec` in
+  `SnapshotJobReconciler`). Opted-in Pods fail fast with
+  `CustomStorageUnavailable` when PageBroker does not support CustomStorage,
+  and before dialing PageBroker or locking the source, the agent scans
+  `/proc/<pid>/maps` of every CUDA process and requires every mapped
+  `libcuda.so` to carry a verifiable driver major version >= 615
+  (`CustomStorageDriverMismatch` otherwise). An optional
+  `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` agent environment variable scopes
+  forward-compat `LD_LIBRARY_PATH` to per-call `cuda-checkpoint-helper` probes
+  for opted-in Pods without modifying the agent's global environment.
+  CustomStorage manifests record the verified container-view driver paths so
+  restore fails fast if the destination container lacks them.
+- **Why**: enabling a 615+ forward-compatibility user-mode driver in PageBroker
+  on a host with an older kernel/user-mode driver (such as R595) previously
+  switched every Pod on the node into PageBroker CustomStorage, causing
+  non-opted-in workloads still running the host UMD to hang in
+  `cuCheckpointProcessLock`. Per-Pod opt-in plus `/proc/<pid>/maps` UMD
+  verification isolates CustomStorage workloads from existing host-UMD Pods on
+  the same node.
+- **Files**: `api/podcontract/{protocol,custom_storage}.go`,
+  `agent/internal/cuda/{custom_storage,cuda}.go`,
+  `agent/internal/executor/{checkpoint,restore}.go`,
+  `agent/internal/controller/{podsnapshotcontent,capture_failure}.go`,
+  `agent/internal/types/{config,inspect,manifest}.go`,
+  `agent/cmd/agent/main.go`,
+  `operator/internal/controller/snapshotjob_reconciler.go`, `CHANGELOG.md`.
+- **Tests**: `api/podcontract/custom_storage_test.go`,
+  `agent/internal/cuda/custom_storage_test.go` (maps parsing, version floor,
+  unversioned/missing/mixed `libcuda.so`, per-call `LD_LIBRARY_PATH` scoping),
+  `agent/internal/executor/checkpoint_test.go` (`TestCheckpointCustomStorageOptInIsolation`,
+  proving non-opt-in Pods stay on `PrepareStagedCheckpoint` and driver-managed
+  capture even when `CustomStorageAvailable=true`),
+  `agent/internal/executor/restore_test.go`,
+  `agent/internal/controller/{podsnapshotcontent,attempt,capture_failure}_test.go`,
+  `agent/internal/types/config_test.go`,
+  `operator/internal/controller/snapshotjob_reconciler_test.go`.
+- **Upstream**: not covered.
+- **Status**: fork only.
+
+## 13. Skip MIG devices and MIG-enabled GPUs in PageBroker GPU engine setup
+
+Commit `6bc195b` `fix(pagebroker): skip MIG devices and MIG-enabled GPUs during GPU engine setup`.
+
+- **What**: before constructing `Device` instances (`cuDevicePrimaryCtxRetain`)
+  or sizing pinned transfer rings in `GpuEngineState`, PageBroker discovers the
+  canonical UUIDs of non-MIG whole physical GPUs — first via dynamic NVML
+  (`libnvidia-ml.so.1`, calling `nvmlShutdown` before returning), falling back
+  to `/proc/driver/nvidia/gpus/*/information` and
+  `/proc/driver/nvidia/capabilities/gpu<minor>/mig/gi*`. Any CUDA-enumerated
+  device outside that allowlist (MIG slices and MIG-enabled parent GPUs) is
+  skipped without retaining a primary context, pinned-memory budgeting counts
+  only eligible whole GPUs, and all-MIG nodes cleanly leave CustomStorage
+  disabled.
+- **Why**: on mixed nodes hosting both MIG slices and whole GPUs, PageBroker
+  runs privileged with `NVIDIA_VISIBLE_DEVICES=all`. Retaining a primary
+  context on a MIG slice consumes slice memory and blocks MIG reconfiguration
+  even though Snapshot supports whole GPUs only.
+- **Files**: `agent/pagebroker/gpu/engine.{hpp,cpp}`, `CHANGELOG.md`.
+- **Tests**: `agent/pagebroker/gpu/engine_test.cpp` (`ProcfsMigFilterTest`,
+  `EngineValidation.AuthoritativeInventoryRejectsInvalidAndMigUuids`), built
+  and run by PageBroker's Dockerfile (`make test`).
+- **Upstream**: not covered.
+- **Status**: fork only.
+
 ## How far upstream has moved
 
 As of 2026-11-15 upstream main is at `94b6fa2a` (2026-11-13). `v0.3.0` is on
@@ -908,6 +982,11 @@ the related designs settle.
 
 Patch 11 (one capture per Pod at a time) can go with patch 5, or right after
 it: a bug fix with no API change.
+
+Patch 13 (PageBroker MIG filtering) is an independent bug fix with no API
+change and can go upstream on its own. Patch 12 (per-Pod CustomStorage opt-in)
+introduces a new annotation and changes node-wide CustomStorage semantics, so
+it needs an upstream design discussion first.
 
 Patch 10's CRIU patch goes to [checkpoint-restore/criu](https://github.com/checkpoint-restore/criu)
 on its own, with a zdtm test, whenever it is ready; nothing here depends on
