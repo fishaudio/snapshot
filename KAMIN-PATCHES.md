@@ -25,7 +25,7 @@ Status as of 2026-12-03.
 | 9 | `0ff9210b` | restore only into a container started with the snapshot's inputs (`nvidia.com/restore-match-inputs`, `RestoreInputsChanged`) | not covered; reason may collide with the restore-retry stack (#899, #902) |
 | 10 | `0fc5cb7c` | build CRIU with a patch that picks another link remap name when the name is taken, so containers of one Pod that share `/dev/shm` can be captured | CRIU: not covered; Snapshot: not covered |
 | 11 | `9b6dc90e` | give a source Pod to one capture at a time, so that its containers are captured in turn | not covered; same code as upstream main |
-| 12 | `f5a071be`, `b8fdc6ec` | gate PageBroker GPU CustomStorage on per-Pod opt-in (`nvidia.com/snapshot-custom-storage`) and verified `libcuda.so` >= 615 | not covered |
+| 12 | `f5a071be`, `b8fdc6ec`, `2caacfaa` | gate PageBroker GPU CustomStorage on per-Pod opt-in (`nvidia.com/snapshot-custom-storage`) and verified `libcuda.so` >= 615 | not covered |
 | 13 | `6bc195b5`, `3c2d0dad` | skip MIG devices and MIG-enabled or MIG-pending GPUs in PageBroker GPU engine setup (fail-closed) | not covered |
 
 None of the patches has an upstream issue or pull request yet.
@@ -854,31 +854,38 @@ Commit `9b6dc90e` `fix(agent): give a source pod to one capture at a time`.
 
 ## 12. Gate PageBroker GPU CustomStorage on per-Pod opt-in and UMD version
 
-Commits `f5a071be` `feat(agent): gate PageBroker GPU CustomStorage on per-pod opt-in and UMD version`
-and `b8fdc6ec` `fix(agent): harden CustomStorage opt-in discovery, driver checks, and restore validation`.
+Commits `f5a071be` `feat(agent): gate PageBroker GPU CustomStorage on per-pod opt-in and UMD version`,
+`b8fdc6ec` `fix(agent): harden CustomStorage opt-in discovery, driver checks, and restore validation`,
+and `2caacfaa` `fix(agent): defer LIB_DIR stat to opt-in capture, remove exported helper global, and resolve restore paths in root`.
 
 - **What**: PageBroker GPU CustomStorage is no longer switched on node-wide
   whenever `cfg.CustomStorageAvailable` is true. A source Pod must opt in with
   `nvidia.com/snapshot-custom-storage: enabled` (absent or `disabled` stays on
-  the driver-managed path; other values fail fast with
-  `CustomStorageMisconfigured` in preflight and `InvalidSpec` in
-  `SnapshotJobReconciler`, matching `nvidia.com/snapshot-multi-gpu`). Opted-in
+  the driver-managed path). Pods with a malformed annotation value fail fast
+  with `CustomStorageMisconfigured` in preflight and `InvalidSpec` in
+  `SnapshotJobReconciler`, matching `nvidia.com/snapshot-multi-gpu`. Opted-in
   Pods fail fast with `CustomStorageUnavailable` when PageBroker does not
-  support CustomStorage. Before invoking `cuda-checkpoint-helper` or dialing
-  PageBroker, the agent scans `/proc/<pid>/maps` across all processes in the
-  container to reject any mapped `libcuda.so` older than 615 or unversioned
-  (`CustomStorageDriverMismatch`), then verifies every detected CUDA process
-  mapped a versioned `libcuda.so` >= 615. If no CUDA processes are detected for
-  an opted-in container (including when a 615+ `libcuda.so` is mapped while
-  `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` is unset), capture fails with
-  `CustomStorageNoCUDAProcesses` rather than `CustomStorageDriverMismatch`. An
-  optional `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` agent environment variable
-  (validated at startup as a single existing absolute directory) scopes
+  support CustomStorage or when a configured `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR`
+  is missing or not a directory at capture time. Before invoking
+  `cuda-checkpoint-helper` or dialing PageBroker, the agent scans
+  `/proc/<pid>/maps` across all processes in the container to reject any mapped
+  `libcuda.so` older than 615 or unversioned (`CustomStorageDriverMismatch`),
+  then verifies every detected CUDA process mapped a versioned `libcuda.so` >=
+  615. If no CUDA processes are detected for an opted-in container (including
+  when a 615+ `libcuda.so` is mapped while `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` is
+  unset), capture fails with `CustomStorageNoCUDAProcesses` rather than
+  `CustomStorageDriverMismatch`. An optional `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR`
+  agent environment variable (validated at startup for single absolute-path
+  syntax only, deferring on-disk checks to opt-in capture so a missing compat
+  directory never blocks agent startup or non-opt-in Pods) scopes
   forward-compat `LD_LIBRARY_PATH` to per-call `cuda-checkpoint-helper` probes
-  for opted-in Pods without modifying the agent's global environment.
-  CustomStorage manifests record the verified container-view driver paths so
-  restore fails fast via `os.Stat` (rejecting missing files, dangling symlinks,
-  directories, and access errors) if the destination container lacks them.
+  for opted-in Pods via `cuda.FilterProcessesWithOptions` without modifying
+  the agent's global environment. CustomStorage manifests record the verified
+  container-view driver paths so restore fails fast via
+  `openat2(RESOLVE_IN_ROOT | RESOLVE_NO_MAGICLINKS)` and `fstat(S_IFREG)`
+  (resolving both relative and absolute symlinks inside the destination
+  container root and rejecting missing files, dangling symlinks, directories,
+  and non-regular files) if the destination container lacks them.
 - **Chart scope**: `charts/snapshot` is intentionally unchanged in this patch
   and does not add `SNAPSHOT_CUSTOM_STORAGE_LIB_DIR` or forward-compat volume
   mounts yet; deployments enabling CustomStorage configure that environment
@@ -906,11 +913,13 @@ and `b8fdc6ec` `fix(agent): harden CustomStorage opt-in discovery, driver checks
   with real staged job-file verification, proving non-opt-in Pods stay on
   `PrepareStagedCheckpoint` and driver-managed capture even when
   `CustomStorageAvailable=true`; `TestInspectContainerCustomStorageHelperAndDriverGating`
-  injecting a fake helper binary into `inspectContainer` to prove `LIB_DIR`
-  isolation, pre-probe rejection of mixed 615/595 containers, and
+  injecting a fake helper binary via `FilterProcessesWithOptions` to prove
+  `LIB_DIR` isolation, pre-probe rejection of mixed 615/595 containers,
+  deferred `LIB_DIR` missing/later-appearing/non-dir behavior, and
   `ErrCustomStorageNoCUDAProcesses` when `LIB_DIR` is unset),
   `agent/internal/executor/restore_test.go` (including dangling symlink,
-  directory, and `ENOTDIR` rejections),
+  directory, `ENOTDIR`, absolute symlink inside target root, and host-escape
+  rejection),
   `agent/internal/controller/{podsnapshotcontent,attempt,capture_failure}_test.go`,
   `agent/internal/types/config_test.go` (`TestAgentConfigValidateCustomStorageLibDir`),
   `operator/internal/controller/snapshotjob_reconciler_test.go`.
