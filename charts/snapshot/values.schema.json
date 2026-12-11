@@ -35,6 +35,22 @@
         }
       }
     },
+    "operator": {
+      "type": "object",
+      "properties": {
+        "priorityClassName": {
+          "type": "string"
+        }
+      }
+    },
+    "daemonset": {
+      "type": "object",
+      "properties": {
+        "priorityClassName": {
+          "type": "string"
+        }
+      }
+    },
     "pageBroker": {
       "type": "object",
       "properties": {
