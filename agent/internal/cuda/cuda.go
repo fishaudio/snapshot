@@ -47,6 +47,11 @@ const (
 
 var podResourcesSocketPath = "/var/lib/kubelet/pod-resources/kubelet.sock"
 
+// helperBinaryPath is the default host cuda-checkpoint-helper executable path.
+// Kept unexported so external packages inject overrides explicitly via
+// FilterProcessesWithOptions rather than mutating package-global state.
+var helperBinaryPath = DefaultHelperBinaryPath
+
 var gpuUUIDPattern = regexp.MustCompile(`^GPU-[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
 
 type CheckpointPhaseTimings struct {
@@ -628,12 +633,33 @@ func orderDRAUUIDsByRuntime(allocatedUUIDs, visibleUUIDs []string) ([]string, er
 // cuda-checkpoint --launch-job that share a /proc namespace with CUDA processes but
 // do not have their own CUDA driver restore thread.
 func FilterProcesses(ctx context.Context, allPIDs []int, log logr.Logger) []int {
+	return FilterProcessesWithLibraryDir(ctx, allPIDs, "", log)
+}
+
+// FilterProcessesWithLibraryDir behaves like FilterProcesses, prepending libDir
+// to LD_LIBRARY_PATH only on the child cuda-checkpoint-helper process when
+// libDir is non-empty. The agent's own process environment is never modified so
+// non-opt-in Pods continue using the host driver libraries.
+func FilterProcessesWithLibraryDir(ctx context.Context, allPIDs []int, libDir string, log logr.Logger) []int {
+	return FilterProcessesWithOptions(ctx, allPIDs, "", libDir, log)
+}
+
+// FilterProcessesWithOptions behaves like FilterProcessesWithLibraryDir while
+// allowing callers to specify the cuda-checkpoint-helper executable path
+// (defaulting to DefaultHelperBinaryPath when helperPath is empty).
+func FilterProcessesWithOptions(ctx context.Context, allPIDs []int, helperPath, libDir string, log logr.Logger) []int {
+	if helperPath == "" {
+		helperPath = helperBinaryPath
+	}
 	cudaPIDs := make([]int, 0, len(allPIDs))
 	for _, pid := range allPIDs {
 		if pid <= 0 {
 			continue
 		}
-		cmd := exec.CommandContext(ctx, DefaultHelperBinaryPath, "--get-restore-tid", "--pid", strconv.Itoa(pid))
+		cmd := exec.CommandContext(ctx, helperPath, "--get-restore-tid", "--pid", strconv.Itoa(pid))
+		if libDir != "" {
+			cmd.Env = prependLibraryPath(os.Environ(), libDir)
+		}
 		output, err := cmd.CombinedOutput()
 		if err != nil {
 			if ctx.Err() != nil {
@@ -647,6 +673,29 @@ func FilterProcesses(ctx context.Context, allPIDs []int, log logr.Logger) []int 
 		cudaPIDs = append(cudaPIDs, pid)
 	}
 	return cudaPIDs
+}
+
+func prependLibraryPath(environ []string, dir string) []string {
+	result := make([]string, 0, len(environ)+1)
+	found := false
+	for _, entry := range environ {
+		if existing, ok := strings.CutPrefix(entry, "LD_LIBRARY_PATH="); ok {
+			if !found {
+				if existing != "" {
+					result = append(result, "LD_LIBRARY_PATH="+dir+":"+existing)
+				} else {
+					result = append(result, "LD_LIBRARY_PATH="+dir)
+				}
+				found = true
+			}
+			continue
+		}
+		result = append(result, entry)
+	}
+	if !found {
+		result = append(result, "LD_LIBRARY_PATH="+dir)
+	}
+	return result
 }
 
 // BuildDeviceMap creates a cuda-checkpoint-helper --device-map value from source and target GPU UUID lists.

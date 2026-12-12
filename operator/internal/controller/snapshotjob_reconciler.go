@@ -165,6 +165,9 @@ func (r *SnapshotJobReconciler) reconcileResources(ctx context.Context, sj *snap
 		if err != nil {
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec, err), ctrl.Result{}, nil
 		}
+		if _, err := podcontract.ParseCustomStorageAnnotation(sj.Spec.PodTemplate.Annotations); err != nil {
+			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec, err), ctrl.Result{}, nil
+		}
 		desiredJob, buildErr := buildSourceJob(sj)
 		if buildErr != nil {
 			return terminalObservation(snapshotv1alpha1.ReasonInvalidSpec, buildErr), ctrl.Result{}, nil

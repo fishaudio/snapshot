@@ -38,6 +38,10 @@ type CheckpointContainerSnapshot struct {
 	GPUDevicePaths map[string]string
 	CuInterpose    *CuInterposeManifest
 
+	// CustomStorageDriverPaths holds the verified container-view libcuda.so
+	// paths mapped by source CUDA processes when CustomStorage is enabled.
+	CustomStorageDriverPaths []string
+
 	// GPUs holds the GPUs the checkpointed container could see, in allocation
 	// order, with the model and driver version where they could be read.
 	GPUs compat.GPUInfo

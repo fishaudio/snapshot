@@ -18,6 +18,7 @@ import (
 	criurpc "github.com/checkpoint-restore/go-criu/v8/rpc"
 	"github.com/go-logr/logr"
 	"github.com/google/uuid"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"k8s.io/client-go/kubernetes"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/criu"
@@ -38,6 +39,10 @@ const pageBrokerAbortTimeout = 30 * time.Second
 var errCompressionUnsupported = errors.New("config.criu.compress is set, but this node's CRIU cannot compress memory pages: " +
 	"it was built without LZ4, or the agent could not check it at startup (see the agent log). " +
 	"Turn config.criu.compress off, or deploy an agent image whose CRIU has LZ4")
+
+// ErrCustomStorageUnavailable refuses a checkpoint that opted into PageBroker
+// GPU CustomStorage on a node whose PageBroker does not support it.
+var ErrCustomStorageUnavailable = errors.New("custom storage was requested, but PageBroker CustomStorage is unavailable on this node")
 
 // cleanupFailure marks a failure from releasing a transaction, as opposed to the
 // capture failure it is reported alongside. The two travel joined, so without a
@@ -129,6 +134,14 @@ type CheckpointRequest struct {
 	// CuInterposeRequested is the workload's explicit opt-in. Capture then fails unless
 	// every CUDA process loaded the shim. Without it, a loaded shim is still captured.
 	CuInterposeRequested bool
+	// CustomStorageRequested is the workload's explicit opt-in to PageBroker GPU
+	// CustomStorage. When false, capture always stays on the driver-managed path
+	// even when PageBroker advertises CustomStorage support.
+	CustomStorageRequested bool
+	// CustomStorageLibDir is an optional forward-compat library directory passed
+	// via LD_LIBRARY_PATH only to per-call cuda-checkpoint-helper probes when
+	// CustomStorageRequested is true. Never set globally on the agent process.
+	CustomStorageLibDir string
 }
 
 type checkpointPhaseTimings struct {
@@ -154,6 +167,9 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	// without saying so. Refuse before the source is touched.
 	if cfg.CRIU.Compress && !cfg.CRIUMemCompression {
 		return nil, failStep(StepConfigureCheckpoint, errCompressionUnsupported)
+	}
+	if req.CustomStorageRequested && !cfg.CustomStorageAvailable {
+		return nil, failStep(StepConfigureCheckpoint, ErrCustomStorageUnavailable)
 	}
 
 	bound := req.StoreID != ""
@@ -181,7 +197,20 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	if err != nil {
 		return nil, failStep(StepInspectSource, err)
 	}
-	usePageBrokerGPU := cfg.CustomStorageAvailable && len(state.CUDAHostPIDs) > 0
+	// CustomStorage is strictly per-Pod opt-in: a node whose PageBroker supports
+	// CustomStorage (for example via a 615+ forward-compat UMD) still runs
+	// non-opt-in Pods on the driver-managed path so host-UMD workloads keep
+	// working unchanged. Opted-in Pods must prove every CUDA process actually
+	// mapped a >= 615 libcuda.so before PageBroker touches them.
+	usePageBrokerGPU := false
+	if req.CustomStorageRequested {
+		driverPaths, err := cuda.VerifyCustomStorageDriver(hostProcPath, state.CUDAHostPIDs)
+		if err != nil {
+			return nil, failStep(StepInspectSource, err)
+		}
+		state.CustomStorageDriverPaths = driverPaths
+		usePageBrokerGPU = true
+	}
 	transactionID := uuid.NewString()
 	broker := pagebroker.Client{ControlSocketPath: cfg.PageBroker.ControlSocketPath}
 	committed := false
@@ -287,7 +316,105 @@ func checkpoint(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger
 	return artifact, nil
 }
 
+type containerHostDeps struct {
+	procRoot      string
+	helperBinary  string
+	resolveCgroup func(int) (string, error)
+	getRootFS     func(int) (string, error)
+	getUpperDir   func(int) (string, error)
+	readMountInfo func(int) ([]types.MountInfo, error)
+	getNetNSInode func(int) (uint64, error)
+	processTree   func(int) []int
+	resolveGPUs   func(context.Context, string, int, *specs.Spec, CheckpointRequest, logr.Logger) (compat.GPUInfo, map[string]string, time.Duration, error)
+}
+
+func defaultContainerHostDeps() containerHostDeps {
+	return containerHostDeps{
+		procRoot:      hostProcPath,
+		resolveCgroup: snapshotruntime.ResolveCgroupRootFromHostPID,
+		getRootFS:     snapshotruntime.GetRootFS,
+		getUpperDir:   snapshotruntime.GetOverlayUpperDir,
+		readMountInfo: snapshotruntime.ReadMountInfo,
+		getNetNSInode: snapshotruntime.GetNetNSInode,
+		processTree:   snapshotruntime.ProcessTreePIDs,
+		resolveGPUs:   resolveCheckpointGPUs,
+	}
+}
+
+func resolveCheckpointGPUs(ctx context.Context, procRoot string, pid int, ociSpec *specs.Spec, req CheckpointRequest, log logr.Logger) (compat.GPUInfo, map[string]string, time.Duration, error) {
+	gpuStart := time.Now()
+	// One nvidia-smi answers both the MIG check and GPU discovery.
+	visible := cuda.ListVisibleGPUs(ctx, procRoot, pid, ociSpec)
+	if err := refuseMIGCapture(log, pid, visible); err != nil {
+		return compat.GPUInfo{}, nil, 0, err
+	}
+	var env []string
+	if ociSpec != nil && ociSpec.Process != nil {
+		env = ociSpec.Process.Env
+	}
+	gpus, err := cuda.DiscoverGPUs(ctx, req.Clientset, req.PodName, req.PodNamespace,
+		req.ContainerName, env, visible, log)
+	gpuDeviceMapDuration := time.Since(gpuStart)
+	if err != nil {
+		return compat.GPUInfo{}, nil, gpuDeviceMapDuration, fmt.Errorf("failed to discover source GPU UUIDs: %w", err)
+	}
+	var gpuUUIDs []string
+	for _, device := range gpus.Devices {
+		gpuUUIDs = append(gpuUUIDs, device.UUID)
+	}
+	gpuDevicePaths, err := cuda.ResolveDevicePaths(procRoot, pid, gpuUUIDs)
+	if err != nil {
+		return compat.GPUInfo{}, nil, gpuDeviceMapDuration, err
+	}
+	return gpus, gpuDevicePaths, gpuDeviceMapDuration, nil
+}
+
+func discoverCheckpointCUDAProcesses(ctx context.Context, procRoot, helperBinary string, allPIDs []int, req CheckpointRequest, log logr.Logger) ([]int, error) {
+	if !req.CustomStorageRequested {
+		return cuda.FilterProcessesWithOptions(ctx, allPIDs, helperBinary, "", log), nil
+	}
+	// Fail closed before invoking the forward-compat helper probe: if any
+	// process in the container mapped an older (< 615) or unversioned
+	// libcuda.so, reject before probing or locking even when another process
+	// in the same container mapped >= 615.
+	if err := cuda.FindIncompatibleCustomStorageDriver(procRoot, allPIDs); err != nil {
+		return nil, err
+	}
+	// Verify SNAPSHOT_CUSTOM_STORAGE_LIB_DIR on demand rather than at agent
+	// startup so a missing or unpopulated compat directory fails only opted-in
+	// Pods without disrupting the agent or non-opt-in workloads on the node.
+	if req.CustomStorageLibDir != "" {
+		info, err := os.Stat(req.CustomStorageLibDir)
+		if err != nil {
+			return nil, fmt.Errorf("%w: SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q cannot be accessed: %v",
+				ErrCustomStorageUnavailable, req.CustomStorageLibDir, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: SNAPSHOT_CUSTOM_STORAGE_LIB_DIR %q is not a directory",
+				ErrCustomStorageUnavailable, req.CustomStorageLibDir)
+		}
+	}
+	cudaHostPIDs := cuda.FilterProcessesWithOptions(ctx, allPIDs, helperBinary, req.CustomStorageLibDir, log)
+	if len(cudaHostPIDs) == 0 {
+		if cuda.HasCompatibleCustomStorageDriver(procRoot, allPIDs) {
+			if req.CustomStorageLibDir == "" {
+				return nil, fmt.Errorf("%w: container mapped libcuda.so >= %d, but cuda-checkpoint-helper detected no CUDA processes (SNAPSHOT_CUSTOM_STORAGE_LIB_DIR is unset)",
+					cuda.ErrCustomStorageNoCUDAProcesses, cuda.CustomStorageMinDriverMajor)
+			}
+			return nil, fmt.Errorf("%w: container mapped libcuda.so >= %d, but cuda-checkpoint-helper (with SNAPSHOT_CUSTOM_STORAGE_LIB_DIR=%q) detected no CUDA processes",
+				cuda.ErrCustomStorageNoCUDAProcesses, cuda.CustomStorageMinDriverMajor, req.CustomStorageLibDir)
+		}
+		return nil, fmt.Errorf("%w: custom storage was requested, but no CUDA processes were detected in the container",
+			cuda.ErrCustomStorageNoCUDAProcesses)
+	}
+	return cudaHostPIDs, nil
+}
+
 func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req CheckpointRequest) (*types.CheckpointContainerSnapshot, time.Duration, error) {
+	return inspectContainerWithDeps(ctx, rt, log, req, defaultContainerHostDeps())
+}
+
+func inspectContainerWithDeps(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, req CheckpointRequest, deps containerHostDeps) (*types.CheckpointContainerSnapshot, time.Duration, error) {
 	containerID := req.ContainerID
 	pid, ociSpec, err := rt.ResolveContainer(ctx, containerID)
 	if err != nil {
@@ -304,27 +431,27 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 	}
 
 	var hostCgroupPath string
-	if cgPath, err := snapshotruntime.ResolveCgroupRootFromHostPID(pid); err == nil && cgPath != "" {
+	if cgPath, err := deps.resolveCgroup(pid); err == nil && cgPath != "" {
 		hostCgroupPath = filepath.Join(snapshotruntime.HostCgroupPath, cgPath)
 	}
 
-	rootFS, err := snapshotruntime.GetRootFS(pid)
+	rootFS, err := deps.getRootFS(pid)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get rootfs: %w", err)
 	}
 
-	upperDir, err := snapshotruntime.GetOverlayUpperDir(pid)
+	upperDir, err := deps.getUpperDir(pid)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get overlay upperdir: %w", err)
 	}
 
-	mountInfo, err := snapshotruntime.ReadMountInfo(pid)
+	mountInfo, err := deps.readMountInfo(pid)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to parse mountinfo: %w", err)
 	}
 	mounts := snapshotruntime.ClassifyMounts(mountInfo, ociSpec, rootFS)
 
-	netNSInode, err := snapshotruntime.GetNetNSInode(pid)
+	netNSInode, err := deps.getNetNSInode(pid)
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to get net namespace inode: %w", err)
 	}
@@ -332,7 +459,7 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 	// Read stdio FD targets (like runc's getPipeFds / descriptors.json).
 	stdioFDs := make([]string, 3)
 	for i := range 3 {
-		target, err := os.Readlink(fmt.Sprintf("%s/%d/fd/%d", snapshotruntime.HostProcPath, pid, i))
+		target, err := os.Readlink(fmt.Sprintf("%s/%d/fd/%d", deps.procRoot, pid, i))
 		if err != nil {
 			log.V(1).Info("Failed to readlink stdio FD", "fd", i, "error", err)
 			continue
@@ -341,11 +468,14 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 	}
 
 	// Discover CUDA processes and GPU UUIDs
-	allPIDs := snapshotruntime.ProcessTreePIDs(pid)
-	cudaHostPIDs := cuda.FilterProcesses(ctx, allPIDs, log)
+	allPIDs := deps.processTree(pid)
+	cudaHostPIDs, err := discoverCheckpointCUDAProcesses(ctx, deps.procRoot, deps.helperBinary, allPIDs, req, log)
+	if err != nil {
+		return nil, 0, err
+	}
 	cudaNamespacePIDs := make([]int, 0, len(cudaHostPIDs))
 	for _, cudaHostPID := range cudaHostPIDs {
-		process, err := snapshotruntime.ReadProcessDetails(snapshotruntime.HostProcPath, cudaHostPID)
+		process, err := snapshotruntime.ReadProcessDetails(deps.procRoot, cudaHostPID)
 		if err != nil {
 			return nil, 0, fmt.Errorf("failed to read process details for CUDA process %d: %w", cudaHostPID, err)
 		}
@@ -361,27 +491,7 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 	var gpuDevicePaths map[string]string
 	var gpuDeviceMapDuration time.Duration
 	if len(cudaHostPIDs) > 0 {
-		gpuStart := time.Now()
-		// One nvidia-smi answers both the MIG check and GPU discovery.
-		visible := cuda.ListVisibleGPUs(ctx, hostProcPath, pid, ociSpec)
-		if err := refuseMIGCapture(log, pid, visible); err != nil {
-			return nil, 0, err
-		}
-		var env []string
-		if ociSpec != nil && ociSpec.Process != nil {
-			env = ociSpec.Process.Env
-		}
-		gpus, err = cuda.DiscoverGPUs(ctx, req.Clientset, req.PodName, req.PodNamespace,
-			req.ContainerName, env, visible, log)
-		gpuDeviceMapDuration = time.Since(gpuStart)
-		if err != nil {
-			return nil, 0, fmt.Errorf("failed to discover source GPU UUIDs: %w", err)
-		}
-		var gpuUUIDs []string
-		for _, device := range gpus.Devices {
-			gpuUUIDs = append(gpuUUIDs, device.UUID)
-		}
-		gpuDevicePaths, err = cuda.ResolveDevicePaths(snapshotruntime.HostProcPath, pid, gpuUUIDs)
+		gpus, gpuDevicePaths, gpuDeviceMapDuration, err = deps.resolveGPUs(ctx, deps.procRoot, pid, ociSpec, req, log)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -408,7 +518,7 @@ func inspectContainer(ctx context.Context, rt snapshotruntime.Runtime, log logr.
 // delivery mount. When a coordinator is in use, it also checks every participant
 // before capture becomes destructive.
 func inspectCuInterpose(ctx context.Context, state *types.CheckpointContainerSnapshot, requested bool) (*types.CuInterposeManifest, error) {
-	inspection, err := cuda.InspectCuInterposeLibraries(snapshotruntime.HostProcPath, state.CUDAHostPIDs, requested)
+	inspection, err := cuda.InspectCuInterposeLibraries(hostProcPath, state.CUDAHostPIDs, requested)
 	if err != nil {
 		return nil, err
 	}
@@ -481,6 +591,9 @@ func configureCheckpoint(
 	if len(state.CUDANSPIDs) > 0 {
 		m.CUDA = types.NewCUDAManifest(state.CUDANSPIDs, state.GPUs)
 		m.CUDA.CustomStorage = customStorage
+		if customStorage && len(state.CustomStorageDriverPaths) > 0 {
+			m.CUDA.CustomStorageDriverPaths = slices.Clone(state.CustomStorageDriverPaths)
+		}
 		m.CUDA.DevicePaths = state.GPUDevicePaths
 		if state.OCISpec != nil && state.OCISpec.Process != nil {
 			m.CUDA.NVIDIAVisibleDevices = cuda.VisibleDevicesValue(state.OCISpec.Process.Env)

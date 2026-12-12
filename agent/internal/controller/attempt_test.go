@@ -38,7 +38,7 @@ func TestAttemptCheckpointReportsFailureWithoutRecordingIt(t *testing.T) {
 	}
 
 	_, err := w.attemptCheckpoint(context.Background(), &snapshotv1alpha1.PodSnapshotContent{}, &corev1.Pod{},
-		"main", "cid", 1, false, "uid", "/artifacts/uid")
+		"main", "cid", 1, false, false, "uid", "/artifacts/uid")
 
 	if !errors.Is(err, want) {
 		t.Errorf("attemptCheckpoint() = %v, want %v", err, want)
@@ -61,7 +61,7 @@ func TestAttemptCheckpointPassesTheResolvedTarget(t *testing.T) {
 	}
 
 	if _, err := w.attemptCheckpoint(context.Background(), content, &corev1.Pod{},
-		"main", "cid", 42, true, "uid", "/artifacts/uid"); err != nil {
+		"main", "cid", 42, true, true, "uid", "/artifacts/uid"); err != nil {
 		t.Fatalf("attemptCheckpoint() = %v", err)
 	}
 
@@ -76,6 +76,9 @@ func TestAttemptCheckpointPassesTheResolvedTarget(t *testing.T) {
 	}
 	if !got.CuInterposeRequested {
 		t.Error("cuInterposeRequested not passed through")
+	}
+	if !got.CustomStorageRequested {
+		t.Error("customStorageRequested not passed through")
 	}
 	if got.StartedAt.IsZero() {
 		t.Error("StartedAt not set")
@@ -102,7 +105,7 @@ func TestAttemptCheckpointInheritsTheCallersBudget(t *testing.T) {
 	want, _ := budget.Deadline()
 
 	if _, err := w.attemptCheckpoint(budget, &snapshotv1alpha1.PodSnapshotContent{}, &corev1.Pod{},
-		"main", "cid", 1, false, "uid", "/a"); err != nil {
+		"main", "cid", 1, false, false, "uid", "/a"); err != nil {
 		t.Fatalf("attemptCheckpoint() = %v", err)
 	}
 
@@ -128,7 +131,7 @@ func TestRunCheckpointRecordsEitherOutcome(t *testing.T) {
 			w := makeNodeController(t, &fakeCheckpointer{err: tc.dumpErr}, content)
 
 			err := w.runCheckpoint(context.Background(), content, makeSourcePod(),
-				"main", "cid", 42, false, string(content.UID), t.TempDir())
+				"main", "cid", 42, false, false, string(content.UID), t.TempDir())
 
 			require.NoError(t, err, "a recorded outcome leaves the queue nothing to retry")
 			got := getContent(t, w, content.Name)
@@ -154,7 +157,7 @@ func TestRunCheckpointReturnsAnUnrecordedFailure(t *testing.T) {
 	w := makeNodeControllerWithInterceptor(t, &fakeCheckpointer{err: errors.New("dump failed")}, funcs, content)
 
 	err := w.runCheckpoint(context.Background(), content, makeSourcePod(),
-		"main", "cid", 42, false, string(content.UID), t.TempDir())
+		"main", "cid", 42, false, false, string(content.UID), t.TempDir())
 
 	require.ErrorContains(t, err, "apiserver unavailable")
 	assert.Empty(t, getContent(t, w, content.Name).Status.Conditions)
@@ -175,7 +178,7 @@ func TestAttemptCheckpointReportsAnExhaustedBudget(t *testing.T) {
 	defer cancel()
 
 	_, err := w.attemptCheckpoint(budget, &snapshotv1alpha1.PodSnapshotContent{}, &corev1.Pod{},
-		"main", "cid", 1, false, "uid", "/a")
+		"main", "cid", 1, false, false, "uid", "/a")
 
 	if !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("attemptCheckpoint() = %v, want %v", err, context.DeadlineExceeded)
