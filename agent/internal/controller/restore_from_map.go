@@ -289,7 +289,7 @@ func restoreSourceOf(err error) string {
 func (w *NodeController) refuseRestoreFromMap(ctx context.Context, pod *corev1.Pod, incompatible *compat.IncompatibleError, source string) bool {
 	reason := source + ": " + compat.Reasons(incompatible.Mismatches)
 	w.compatibility.logRestoreRefusal(pod, incompatible, reason)
-	return w.finishRestore(ctx, pod, nil, corev1.ConditionFalse, podcontract.RestoreReasonIncompatible, refusalMessage(reason)) != nil
+	return w.endPreflight(ctx, pod, podcontract.RestoreReasonIncompatible, refusalMessage(reason))
 }
 
 // joinPendingErrors keeps a restore-from-map Pod pending under the reason of

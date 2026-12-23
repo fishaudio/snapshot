@@ -33,8 +33,12 @@ const legacyRestoredPodMessage = "A node agent older than this one restored this
 // nothing, or when a destination container started after the restore ended.
 // That container gets restore-failed in its own StatusDirPath, so
 // its restore proxy exits with code 112 as it did before the upgrade. It
-// returns whether the Pod needs another run.
+// returns whether the Pod needs another run. A restore-from-map Pod keeps its
+// results on the control volume, so it continues.
 func (w *NodeController) failLegacyRestoredPod(ctx context.Context, pod *corev1.Pod) bool {
+	if usesRestoreClaim(pod) {
+		return false
+	}
 	condition := findRestoredCondition(pod)
 	if _, recorded := pod.Annotations[podcontract.RestoreContainerIDsAnnotation]; recorded ||
 		condition == nil || !isRestoreTerminal(pod) || pod.DeletionTimestamp != nil || !isRestorePodActive(pod) {

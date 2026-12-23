@@ -1304,10 +1304,17 @@ func TestRestoreWritesTheRefreshEnvironmentFirst(t *testing.T) {
 
 	tests := []struct {
 		name       string
+		without    bool
 		writeErr   error
 		wantStep   Step
 		wantEvents []string
 	}{
+		{
+			name:       "not wanted",
+			without:    true,
+			wantStep:   StepPrepareRestore,
+			wantEvents: []string{"mount bundle", "unmount bundle"},
+		},
 		{
 			name:       "written",
 			wantStep:   StepPrepareRestore,
@@ -1339,6 +1346,7 @@ func TestRestoreWritesTheRefreshEnvironmentFirst(t *testing.T) {
 			_, err := Restore(ctx, rt, testr.New(t), RestoreRequest{
 				BasePath: base, ContentUID: "content", ArtifactContainerName: "main", ContainerID: "placeholder",
 				PageBrokerControlSocketPath: socketPath, SkipCompatCheck: true,
+				WithoutRefreshEnvironment: tt.without,
 			}, &bundleMounter{restoreSourceMounter{events: &events}})
 
 			if got := StepOf(err); got != tt.wantStep {
@@ -1346,6 +1354,9 @@ func TestRestoreWritesTheRefreshEnvironmentFirst(t *testing.T) {
 			}
 			if !reflect.DeepEqual(events, tt.wantEvents) {
 				t.Errorf("events = %q, want %q", events, tt.wantEvents)
+			}
+			if tt.without {
+				return
 			}
 			// restoreFakeRuntime resolves every container to PID 123.
 			if gotPID != 123 {

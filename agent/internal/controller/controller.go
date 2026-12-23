@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -77,6 +78,9 @@ type NodeController struct {
 	restoreSentinelExistsFn func(int, string) (bool, error)
 	controlSentinelExistsFn func(int, string) (bool, error)
 	sendSignalFn            func(logr.Logger, int, syscall.Signal, string) error
+	// controlFiles is the control directory of a restore-from-map Pod's running
+	// containers, which holds the restore's claim and results.
+	controlFiles controlFiles
 	// hostProcPath is where the agent reads the node's processes; tests point it elsewhere.
 	hostProcPath string
 
@@ -124,6 +128,10 @@ type NodeController struct {
 
 	// restoreCompletions holds a restoreCompletion per UID until its status lands.
 	restoreCompletions sync.Map
+
+	// endingRestores holds, per restore Pod UID, the destinations of an ended
+	// restore whose container had not started yet, for later passes to end.
+	endingRestores sync.Map
 
 	// restoresWithoutStore holds a restoreStoreWait per UID of a pod whose
 	// restore is in progress and cannot use its store.
@@ -255,6 +263,9 @@ const (
 	restoreResultSucceeded
 	restoreResultFailed
 	restoreResultIncompatible
+	// restoreResultDeclined: the destination's workload had already decided
+	// to start without a restore, so the agent left it alone.
+	restoreResultDeclined
 )
 
 type restoreResult struct {
@@ -263,8 +274,10 @@ type restoreResult struct {
 	// empty for a restore-from Pod, which has one PodSnapshot.
 	snapshot string
 	state    restoreResultState
-	// reason explains a failed or incompatible outcome.
+	// reason explains a failed, incompatible or declined outcome.
 	reason string
+	// declinedReason is the condition reason of a declined outcome.
+	declinedReason string
 	// containerID is the container the restore ran in, empty when the
 	// destination had none.
 	containerID string
@@ -295,6 +308,9 @@ type restoreOperation struct {
 	// targetPodIP is the restore Pod's IP, which restored TCP connections
 	// move to.
 	targetPodIP string
+	// claimed means restore-claim is the agent's for this container. See
+	// claimForRestore.
+	claimed bool
 }
 
 const (
@@ -411,6 +427,7 @@ func newDefaultController(
 		restoreSentinelExistsFn: snapshotruntime.RestoreSentinelExists,
 		controlSentinelExistsFn: snapshotruntime.ControlSentinelExists,
 		sendSignalFn:            snapshotruntime.SendSignalToPID,
+		controlFiles:            snapshotruntime.ContainerControlDirs{ProcRoot: snapshotruntime.HostProcPath},
 		hostProcPath:            snapshotruntime.HostProcPath,
 		reviveGPUProcessesFn:    cuda.ReviveProcessTree,
 		hookExec:                rt,
@@ -647,6 +664,7 @@ func (w *NodeController) forgetRestorePod(obj interface{}) {
 	w.handledRestores.Delete(string(pod.UID))
 	w.podIPWaits.Delete(string(pod.UID))
 	w.restoreCompletions.Delete(pod.UID)
+	w.endingRestores.Delete(pod.UID)
 	if w.groupRestore != nil {
 		w.groupRestore.forgetGroupTarget(pod.UID)
 	}
@@ -780,6 +798,7 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		completion := held.(restoreCompletion)
 		if completion.request.matches(pod) && pod.DeletionTimestamp == nil {
 			requeue = w.retryRestoreCompletion(ctx, pod, completion) != nil
+			requeue = w.continueEndingRestore(ctx, pod) || requeue
 			return
 		}
 		w.restoreCompletions.Delete(pod.UID)
@@ -825,10 +844,12 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 	} else if handled {
 		requeue = w.removeRestoreFinalizerWithEvent(ctx, pod)
 		requeue = w.failLegacyRestoredPod(ctx, pod) || requeue
+		requeue = w.continueEndingRestore(ctx, pod) || requeue
 		return
 	} else if isRestoreTerminal(pod) {
 		requeue = w.handleTerminalRestorePod(ctx, pod)
 		requeue = w.failLegacyRestoredPod(ctx, pod) || requeue
+		requeue = w.continueEndingRestore(ctx, pod) || requeue
 		return
 	}
 	if pod.DeletionTimestamp != nil {
@@ -880,6 +901,9 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 		return w.handleRestorePreflightError(ctx, pod, err)
 	}
 	w.restoresWithoutStore.Delete(string(pod.UID))
+	// An end whose outcome could not be recorded no longer applies; the
+	// containers it ended hold restore-failed, which keeps this pass out.
+	w.endingRestores.Delete(pod.UID)
 
 	// Protect the Pod version used for preflight before publishing progress.
 	protected, err := w.addRestoreFinalizer(ctx, pod)
@@ -1199,7 +1223,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 		return true
 	}
 	pod = written
-	if !restoreStarted {
+	if !restoreStarted && !usesRestoreClaim(pod) {
 		warnControlVolumeOnDisk(ctx, w.clientset, w.log, pod)
 	}
 
@@ -1253,6 +1277,12 @@ type restoreTally struct {
 	incompatibilityReasons []string
 	// failureReasons holds "<destination>: <cause>" for each failed destination.
 	failureReasons []string
+	// declined holds the destinations whose workload started without a
+	// restore, declineReasons "<destination>: <cause>" for each, and
+	// declinedReasons the condition reason of each.
+	declined        []string
+	declineReasons  []string
+	declinedReasons []string
 	// coldStarted are the destinations held for a cold start.
 	coldStarted []string
 	// coldStartFailures are those whose cold start could not start.
@@ -1313,6 +1343,10 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.failureReasons = append(tally.failureReasons, reason)
 		case restoreResultPending:
 			tally.pending = append(tally.pending, result.destination)
+		case restoreResultDeclined:
+			tally.declined = append(tally.declined, result.destination)
+			tally.declineReasons = append(tally.declineReasons, fmt.Sprintf("%s: %s", result.destination, result.reason))
+			tally.declinedReasons = append(tally.declinedReasons, result.declinedReason)
 		case restoreResultIncompatible:
 			tally.incompatible = append(tally.incompatible, result.destination)
 			tally.tallyColdStart(result)
@@ -1380,7 +1414,7 @@ func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 			reason:  podcontract.RestoreReasonInProgress,
 			message: t.progressMessage(snapshotName),
 		}
-	case len(t.failed) == 0 && len(t.incompatible) == 0:
+	case len(t.failed) == 0 && len(t.incompatible) == 0 && len(t.declined) == 0:
 		return restoreVerdict{
 			status: corev1.ConditionTrue,
 			reason: podcontract.RestoreReasonSucceeded,
@@ -1389,25 +1423,41 @@ func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 		}
 	case len(t.succeeded) != 0:
 		// Causes can contain commas, so entries are separated by semicolons.
-		notRestored := append(append([]string{}, t.failureReasons...), t.incompatible...)
+		notRestored := append(append(append([]string{}, t.failureReasons...), t.incompatible...), t.declineReasons...)
 		return restoreVerdict{
 			status: corev1.ConditionFalse,
 			reason: podcontract.RestoreReasonPartiallySucceeded,
 			message: fmt.Sprintf("Restored %d of %d destination containers from %s; not restored: %s",
 				len(t.succeeded), t.total, from, strings.Join(notRestored, "; ")),
 		}
+	case len(t.failed) == 0 && len(t.incompatible) == 0:
+		// Every workload started without the restore first. That says nothing
+		// about the snapshot, so it is not a failure of the restore.
+		return restoreVerdict{
+			status: corev1.ConditionFalse,
+			reason: t.declinedReason(),
+			message: fmt.Sprintf("Restore from %s did not run: the workload of %d destination container(s) started without a restore first: %s",
+				from, len(t.declined), strings.Join(t.declineReasons, "; ")),
+		}
 	case len(t.failed) == 0:
 		return restoreVerdict{
 			status:  corev1.ConditionFalse,
 			reason:  podcontract.RestoreReasonIncompatible,
-			message: refusalMessage(strings.Join(t.incompatibilityReasons, "; ")),
+			message: refusalMessage(strings.Join(t.incompatibilityReasons, "; ")) + t.alsoDeclined(),
 		}
 	case len(t.incompatible) != 0:
 		return restoreVerdict{
 			status: corev1.ConditionFalse,
 			reason: podcontract.RestoreReasonFailed,
 			message: fmt.Sprintf("Restore failed for %d destination container(s) and refused %d incompatible destination(s) from %s: %s",
-				len(t.failed), len(t.incompatible), from, strings.Join(t.failureReasons, "; ")),
+				len(t.failed), len(t.incompatible), from, strings.Join(t.failureReasons, "; ")) + t.alsoDeclined(),
+		}
+	case len(t.declined) != 0:
+		return restoreVerdict{
+			status: corev1.ConditionFalse,
+			reason: podcontract.RestoreReasonFailed,
+			message: fmt.Sprintf("Restore failed for %d destination container(s) from %s: %s",
+				len(t.failed), from, strings.Join(t.failureReasons, "; ")) + t.alsoDeclined(),
 		}
 	default:
 		return restoreVerdict{
@@ -1419,6 +1469,26 @@ func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 	}
 }
 
+// declinedReason is the condition reason of a pass in which every
+// destination's workload started without a restore: their own reason when
+// they all agree, else RestoreReasonEndedByWorkload, which covers them all.
+func (t restoreTally) declinedReason() string {
+	if reasons := slices.Compact(slices.Clone(t.declinedReasons)); len(reasons) == 1 {
+		return reasons[0]
+	}
+	return podcontract.RestoreReasonEndedByWorkload
+}
+
+// alsoDeclined names, after a failure or refusal, the destinations whose
+// workload started without a restore. It is empty when there are none.
+func (t restoreTally) alsoDeclined() string {
+	if len(t.declined) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("; %d destination container(s) started without a restore first: %s",
+		len(t.declined), strings.Join(t.declineReasons, "; "))
+}
+
 func (t restoreTally) progressMessage(snapshotName string) string {
 	counts := []string{
 		fmt.Sprintf("%d succeeded", len(t.succeeded)),
@@ -1426,6 +1496,9 @@ func (t restoreTally) progressMessage(snapshotName string) string {
 	}
 	if len(t.incompatible) != 0 {
 		counts = append(counts, fmt.Sprintf("%d incompatible", len(t.incompatible)))
+	}
+	if len(t.declined) != 0 {
+		counts = append(counts, fmt.Sprintf("%d started without a restore", len(t.declined)))
 	}
 	counts = append(counts, fmt.Sprintf("%d pending", len(t.pending)))
 
@@ -1481,6 +1554,11 @@ func (w *NodeController) restoreDestinationOnce(
 	}
 	result.containerID = containerID
 	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
+	if usesRestoreClaim(pod) {
+		// Its containers are not restored again, and claimForRestore finds the
+		// results of an earlier restore on the control volume.
+		record = nil
+	}
 	reason, skip, err := w.notRestoredAgain(ctx, plan.sourceFor(destination).postRestoreAction, record[destination], containerID)
 	if err == nil && !skip {
 		// The agent writes restore-complete here itself before it records the container.
@@ -1514,6 +1592,15 @@ func (w *NodeController) restoreDestinationOnce(
 			result.state = restoreResultIncompatible
 			result.reason = compat.Reasons(incompatible.Mismatches)
 			w.compatibility.logRestoreRefusal(pod, incompatible, result.reason)
+			return result
+		}
+		var declined *restoreDeclinedError
+		if errors.As(err, &declined) {
+			result.state = restoreResultDeclined
+			result.reason = declined.message
+			result.declinedReason = declined.reason
+			log.Info("Not restoring a destination container whose workload started without a restore",
+				"reason", declined.reason, "message", declined.message)
 			return result
 		}
 		result.state = restoreResultFailed
@@ -1591,20 +1678,28 @@ func (w *NodeController) resolveRestoreContainerID(ctx context.Context, pod *cor
 //     same deadline. The restore preflight already checked its settings;
 //     nothing checks its file before step 2, so the release is not delayed.
 //     A failure here also fails the restore and kills the container.
+//
+// In a restore-from-map Pod, claimForRestore comes first and decides whether
+// any of this happens.
 func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *restorePlan, destination, containerID string, startedAt time.Time, restoreStarted bool) (retErr error) {
 	op := w.newRestoreOperation(pod, plan, destination, containerID, startedAt)
 	// Without this the placeholder keeps waiting for a restore that panicked.
 	defer recoverPanic(op.log, "restore", func(err error) {
 		retErr = op.failRestore(ctx, err)
 	}, "destination", destination)
-	if restoreStarted {
-		completed, err := op.recoverCompletedRestore(ctx)
-		if err != nil {
-			return err
-		}
-		if completed {
-			return op.recoverPostRestore(ctx)
-		}
+	var completed bool
+	var err error
+	switch {
+	case usesRestoreClaim(pod):
+		completed, err = op.claimForRestore(ctx)
+	case restoreStarted:
+		completed, err = op.recoverCompletedRestore(ctx)
+	}
+	if err != nil {
+		return err
+	}
+	if completed {
+		return op.recoverPostRestore(ctx)
 	}
 
 	record, err := op.startAttempt(ctx)
@@ -1644,6 +1739,11 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 			// A refused destination keeps its placeholder: nothing to release.
 			if held := op.holdForColdStart(ctx, incompatible, false); held != nil {
 				return held
+			}
+			if usesRestoreClaim(pod) {
+				// The claim keeps a second restore out, and the container
+				// starts without one now instead of when its own wait runs out.
+				w.endDestination(ctx, pod, destination, containerID, op.log)
 			}
 			return incompatible
 		}
@@ -1753,6 +1853,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 		DestinationContainerName:    op.destination,
 		SkipCompatCheck:             op.skipCompatCheck,
 		WithoutProxy:                w.withoutProxy || restoresFromMap(op.pod),
+		WithoutRefreshEnvironment:   usesRestoreClaim(op.pod),
 		Clientset:                   w.clientset,
 		CustomStorageAvailable:      w.config.CustomStorageAvailable,
 		PageBrokerControlSocketPath: w.config.PageBroker.ControlSocketPath,
@@ -1766,11 +1867,20 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 func (op *restoreOperation) failRestore(ctx context.Context, restoreErr error) error {
 	w := op.controller
 	logWithStep(op.log, restoreErr).Error(restoreErr, "External restore failed")
+	if usesRestoreClaim(op.pod) && !op.claimed {
+		// It failed before it claimed the container, as after a panic.
+		w.endDestination(ctx, op.pod, op.destination, op.containerID, op.log)
+		return restoreErr
+	}
 	// Re-resolve because restore may fail before discovering the placeholder PID.
 	placeholderHostPID, _, err := w.runtime.ResolveContainer(ctx, op.containerID)
 	if err != nil {
 		// With no process in the container, there is no root filesystem to
-		// write restore-failed into, and nothing to kill.
+		// write restore-failed into, and nothing to kill. A control volume
+		// outlives the container.
+		if usesRestoreClaim(op.pod) {
+			w.markRestoreFailedOnNode(ctx, op.pod, op.destination, op.containerID, op.log)
+		}
 		return errors.Join(restoreErr, fmt.Errorf("placeholder PID could not be resolved after restore failure: %w", err))
 	}
 	op.markRestoreFailed(placeholderHostPID)
@@ -1786,7 +1896,7 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 	// Any PID inside the container mount namespace reaches the container's
 	// own root filesystem through /host/proc/<pid>/root.
 	contents := podcontract.FormatRestoreComplete(podcontract.RestoreComplete{PID: restored.RestoredPID})
-	if err := w.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
+	if err := w.writeRestoreResult(op.pod, placeholderHostPID, podcontract.RestoreCompleteFile, contents); err != nil {
 		op.log.Error(err, "Failed to write restore-complete sentinel")
 		op.markRestoreFailed(placeholderHostPID)
 		if killErr := op.killPlaceholder(placeholderHostPID, "restore sentinel failed"); killErr != nil {
@@ -1802,7 +1912,7 @@ func (op *restoreOperation) completeRestore(ctx context.Context, restored execut
 // not come even when the kill does not land. It is best effort: the kill must
 // happen whether or not the marker was written.
 func (op *restoreOperation) markRestoreFailed(placeholderHostPID int) {
-	if err := op.controller.writeRestoreSentinelFn(placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedSentinelContents); err != nil {
+	if err := op.controller.writeRestoreResult(op.pod, placeholderHostPID, podcontract.RestoreFailedFile, restoreFailedContents(op.pod)); err != nil {
 		op.log.Error(err, "Failed to write restore-failed sentinel")
 	}
 }
@@ -1954,11 +2064,13 @@ type standaloneRestoreRequest struct {
 
 func restoreRequestOf(pod *corev1.Pod) standaloneRestoreRequest {
 	return standaloneRestoreRequest{
-		uid:               pod.UID,
-		snapshot:          pod.Annotations[podcontract.RestoreFromAnnotation],
-		mapping:           pod.Annotations[podcontract.RestoreContainerMapAnnotation],
-		fromMap:           pod.Annotations[podcontract.RestoreFromMapAnnotation],
-		skipCompatibility: podcontract.SkipCompatCheckFromAnnotations(pod.Annotations),
+		uid:      pod.UID,
+		snapshot: pod.Annotations[podcontract.RestoreFromAnnotation],
+		mapping:  pod.Annotations[podcontract.RestoreContainerMapAnnotation],
+		fromMap:  pod.Annotations[podcontract.RestoreFromMapAnnotation],
+		// A skip request does not reopen a restore-from-map restore, so it
+		// must not drop its verdict either.
+		skipCompatibility: !usesRestoreClaim(pod) && podcontract.SkipCompatCheckFromAnnotations(pod.Annotations),
 	}
 }
 
@@ -2111,15 +2223,7 @@ func (w *NodeController) finishRestoreFinalizer(ctx context.Context, pod *corev1
 func (w *NodeController) failRestorePod(ctx context.Context, pod *corev1.Pod, cause error) bool {
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
 	w.log.Error(cause, "Restore request failed", "pod", podKey)
-	err := w.finishRestore(
-		ctx,
-		pod,
-		nil,
-		corev1.ConditionFalse,
-		podcontract.RestoreReasonFailed,
-		cause.Error(),
-	)
-	return err != nil
+	return w.endPreflight(ctx, pod, podcontract.RestoreReasonFailed, cause.Error())
 }
 
 // standaloneGroupMemberError refuses a restore requested through the
@@ -2153,7 +2257,7 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		if condition := findRestoredCondition(pod); restoreRefused(pod) && condition.Message == message {
 			return w.removeRestoreFinalizerWithEvent(ctx, pod)
 		}
-		return w.finishRestore(ctx, pod, nil, corev1.ConditionFalse, podcontract.RestoreReasonIncompatible, message) != nil
+		return w.endPreflight(ctx, pod, podcontract.RestoreReasonIncompatible, message)
 	}
 	// The compatibility check is the only preflight step that refuses a restore as
 	// incompatible, and it always returns the refusal with the plan.
@@ -2186,11 +2290,11 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 			message = fmt.Sprintf("%s for %s while the restore was in progress", message, restoreStoreWaitTimeout)
 		}
 		w.log.Error(cause, "Restore request failed", "pod", fmt.Sprintf("%s/%s", pod.Namespace, pod.Name))
-		err := w.finishRestore(ctx, pod, nil, corev1.ConditionFalse, snapshotstore.ReasonStoreUnavailable, message)
-		if err == nil {
+		requeue := w.endPreflight(ctx, pod, snapshotstore.ReasonStoreUnavailable, message)
+		if !requeue {
 			w.restoresWithoutStore.Delete(string(pod.UID))
 		}
-		return err != nil
+		return requeue
 	}
 
 	var pending *restorePendingError
@@ -2208,6 +2312,9 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 		w.log.V(1).Info("Restore remains in progress while a dependency is pending", "pod", podKey, "reason", pending.reason, "message", pending.message)
 		emitPodEvent(ctx, w.clientset, w.log, pod, snapshotEventComponent, corev1.EventTypeNormal, pending.reason, pending.message)
 		return true
+	}
+	if ended, requeue := w.endRestoreAfterSnapshotWait(ctx, pod, pending); ended {
+		return requeue
 	}
 	// Report a pending transition only when the observed condition changes.
 	if condition := findRestoredCondition(pod); condition != nil &&

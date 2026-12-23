@@ -204,6 +204,33 @@ func TestResolveRestoreRetryLimit(t *testing.T) {
 	}
 }
 
+// A ConfigMap that predates restore.snapshotWaitSeconds still bounds the wait;
+// an explicit zero waits for as long as it takes.
+func TestRestoreSpecSnapshotWait(t *testing.T) {
+	for document, want := range map[string]time.Duration{
+		"timeoutSeconds: 60\n":                          time.Minute,
+		"timeoutSeconds: 60\nsnapshotWaitSeconds: 45\n": 45 * time.Second,
+		"timeoutSeconds: 60\nsnapshotWaitSeconds: 0\n":  0,
+	} {
+		var spec RestoreSpec
+		require.NoError(t, yaml.Unmarshal([]byte(document), &spec))
+
+		require.NoError(t, spec.Validate(), document)
+		assert.Equal(t, want, spec.SnapshotWait(), document)
+	}
+}
+
+func TestRestoreSpecBoundsTheSnapshotWait(t *testing.T) {
+	for wait, valid := range map[int]bool{-1: false, 0: true, int(maxTimeoutSeconds): true, int(maxTimeoutSeconds) + 1: false} {
+		err := (&RestoreSpec{TimeoutSeconds: 60, SnapshotWaitSeconds: &wait}).Validate()
+		if valid {
+			require.NoError(t, err, wait)
+		} else {
+			require.ErrorContains(t, err, "restore.snapshotWaitSeconds", wait)
+		}
+	}
+}
+
 func TestRestoreSpecRejectsANegativeRetryLimit(t *testing.T) {
 	if err := (&RestoreSpec{TimeoutSeconds: 60, DefaultRetryLimit: ptr.To(-1)}).Validate(); err == nil {
 		t.Error("a negative defaultRetryLimit should not validate")

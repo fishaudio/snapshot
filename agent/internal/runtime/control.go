@@ -202,6 +202,85 @@ func writeRefreshEnvironmentInDir(ctx context.Context, dir *os.File, process *sp
 		})
 }
 
+// ContainerControlDirs reaches the snapshot-control directory of a running
+// container through ProcRoot/<pid>/root, the agent's view of the container's
+// mount namespace. The PID passed to its methods must be one inside the
+// container; its init process is the usual choice.
+type ContainerControlDirs struct {
+	ProcRoot string
+}
+
+// Read returns a control file, or nil when nothing exists under the name.
+func (c ContainerControlDirs) Read(hostPID int, name string) ([]byte, error) {
+	dir, err := openContainerControlDir(c.ProcRoot, hostPID)
+	if err != nil {
+		return nil, fmt.Errorf("control file %q: %w", name, err)
+	}
+	defer dir.Close()
+	return readSentinelInDir(dir, name)
+}
+
+// Write atomically writes a control file, replacing one that exists.
+func (c ContainerControlDirs) Write(hostPID int, name string, contents []byte) error {
+	dir, err := openContainerControlDir(c.ProcRoot, hostPID)
+	if err != nil {
+		return fmt.Errorf("control file %q: %w", name, err)
+	}
+	defer dir.Close()
+	return WriteFileInDir(dir, name, 0o644, func(w io.Writer) error {
+		_, err := w.Write(contents)
+		return err
+	})
+}
+
+// Create creates a control file holding contents only if nothing exists under
+// its name, and reports whether this call created it. The contents go to a
+// temporary file in the same directory first, which is then hard-linked to
+// name: the link fails if anything exists under name, so it decides a claim
+// between the agent and the workload as an exclusive create would, and name is
+// never seen empty or partly written. Whatever exists under the name is left
+// as it is, never followed: false, without error. The temporary file is
+// removed either way; created is also true when removing it failed, with that
+// error.
+func (c ContainerControlDirs) Create(hostPID int, name string, contents []byte) (created bool, err error) {
+	dir, err := openContainerControlDir(c.ProcRoot, hostPID)
+	if err != nil {
+		return false, fmt.Errorf("control file %q: %w", name, err)
+	}
+	defer dir.Close()
+	return createFileInDir(dir, name, contents)
+}
+
+// createFileInDir creates name in dir with contents, as
+// ContainerControlDirs.Create does.
+func createFileInDir(dir *os.File, name string, contents []byte) (bool, error) {
+	if name == "" || name != filepath.Base(name) || name == ".." {
+		return false, fmt.Errorf("invalid control file name %q", name)
+	}
+	// Written whole under a name nobody else uses, then linked.
+	tmp := "." + name + "." + rand.Text()
+	if err := WriteFileInDir(dir, tmp, 0o644, func(w io.Writer) error {
+		_, err := w.Write(contents)
+		return err
+	}); err != nil {
+		return false, err
+	}
+	dfd := int(dir.Fd())
+	linkErr := unix.Linkat(dfd, tmp, dfd, name, 0)
+	removeErr := unix.Unlinkat(dfd, tmp, 0)
+	switch {
+	case errors.Is(linkErr, unix.EEXIST):
+		// A temporary file left behind is only litter; losing the claim is
+		// the answer either way.
+		return false, nil
+	case linkErr != nil:
+		return false, fmt.Errorf("link %s to %s in %s: %w", tmp, name, dir.Name(), linkErr)
+	case removeErr != nil && !errors.Is(removeErr, unix.ENOENT):
+		return true, fmt.Errorf("remove %s in %s: %w", tmp, dir.Name(), removeErr)
+	}
+	return true, nil
+}
+
 // PodControlVolumes locates the control volumes under a kubelet Pod directory.
 type PodControlVolumes struct {
 	PodsDir string

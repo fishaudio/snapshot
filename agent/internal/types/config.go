@@ -222,10 +222,20 @@ func (c *CheckpointSpec) Validate() error {
 // defaultRestoreRetryLimit keeps restore retry opt-in, so upgrading changes no existing restore.
 const defaultRestoreRetryLimit = 0
 
+// defaultSnapshotWaitSeconds bounds a restore's wait for its snapshot when the config omits it.
+const defaultSnapshotWaitSeconds = 60
+
 // RestoreSpec holds settings for the CRIU restore process.
 type RestoreSpec struct {
 	// TimeoutSeconds bounds a destination container's restore, across all of its attempts.
 	TimeoutSeconds int `yaml:"timeoutSeconds"`
+
+	// SnapshotWaitSeconds bounds how long a restore Pod with podcontract.RestoreFromMapAnnotation
+	// waits for its PodSnapshots to be ready to restore, counted from when its first destination
+	// container started. Past it the agent ends the restore the way a failed one ends, and the
+	// destination containers start without it. Absent is read as defaultSnapshotWaitSeconds, and
+	// zero waits for as long as it takes.
+	SnapshotWaitSeconds *int `yaml:"snapshotWaitSeconds"`
 
 	// DefaultRetryLimit is how many more attempts a destination container gets after its first
 	// restore attempt fails. Absent is read as defaultRestoreRetryLimit. A restore Pod can override
@@ -246,6 +256,14 @@ func (c *RestoreSpec) ResolveRetryLimit() int {
 	return *c.DefaultRetryLimit
 }
 
+// SnapshotWait bounds a restore's wait for its snapshot. Zero means no bound.
+func (c *RestoreSpec) SnapshotWait() time.Duration {
+	if c.SnapshotWaitSeconds == nil {
+		return defaultSnapshotWaitSeconds * time.Second
+	}
+	return time.Duration(*c.SnapshotWaitSeconds) * time.Second
+}
+
 func (c *RestoreSpec) RestoreTimeout() time.Duration {
 	if c.TimeoutSeconds <= 0 {
 		return 0
@@ -264,6 +282,12 @@ func (c *RestoreSpec) Validate() error {
 		return &ConfigError{
 			Field:   "restore.timeoutSeconds",
 			Message: fmt.Sprintf("restore.timeoutSeconds must not exceed %d", maxTimeoutSeconds),
+		}
+	}
+	if wait := c.SnapshotWaitSeconds; wait != nil && (*wait < 0 || int64(*wait) > maxTimeoutSeconds) {
+		return &ConfigError{
+			Field:   "restore.snapshotWaitSeconds",
+			Message: fmt.Sprintf("restore.snapshotWaitSeconds must be between 0 and %d", maxTimeoutSeconds),
 		}
 	}
 	return nil

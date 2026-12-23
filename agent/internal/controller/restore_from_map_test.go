@@ -10,7 +10,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 
@@ -68,6 +67,16 @@ func fanInRestorePod() *corev1.Pod {
 	// which the Pod's messages follow.
 	shaped.Annotations[podcontract.RestoreFromMapAnnotation] = fanInMapping
 	return shaped
+}
+
+// installFanInVolume gives the containers of fanInRestorePod their PIDs and
+// control directories.
+func installFanInVolume(t *testing.T, w *NodeController) *controlVolume {
+	t.Helper()
+	w.runtime = runtimeWithPIDs(map[string]int{"prefill-id": 100, "decode-id": 200, "router-id": 300})
+	volume := newControlVolume(map[int]string{100: "prefill", 200: "decode", 300: "router"})
+	volume.install(t, w)
+	return volume
 }
 
 // readySnapshotObjectsFor returns a Ready PodSnapshot named name and its bound
@@ -419,12 +428,15 @@ func TestPreflightRestoreFromMapRejectsInvalidPods(t *testing.T) {
 			mutate(pod)
 			sources := readyFanInSources()
 			w := makeFanInController(t, pod, sources)
+			volume := installFanInVolume(t, w)
 			gets := countGets(t, w, sources.objects())
 			w.restoreFn = noRestoreExpected(t)
 
 			requeue := w.reconcileRestorePod(context.Background(), pod)
 
 			assert.False(t, requeue)
+			assert.Contains(t, volume.kills(), "prefill", "it starts without a restore at once")
+			assert.NotContains(t, volume.kills(), "router")
 			assert.Zero(t, *gets, "an invalid Pod fails before any API read")
 			assert.Contains(t, string(lastPodStatusApply(t, w).GetPatch()), `"reason":"RestoreFailed"`)
 			assertNoRestoreFinalizer(t, w)
@@ -441,6 +453,7 @@ func TestRestoreFromMapRefusesAPodGroupFromTheQueue(t *testing.T) {
 			pod.Annotations[podcontract.RestoreFromGroupAnnotation] = "group-a"
 			pod.Annotations[podcontract.RestoreGroupUIDAnnotation] = "group-uid"
 			w := makeFanInController(t, pod, readyFanInSources())
+			volume := installFanInVolume(t, w)
 			w.restoreFn = noRestoreExpected(t)
 			if enabled {
 				w.podGroups = &podGroups{}
@@ -453,6 +466,7 @@ func TestRestoreFromMapRefusesAPodGroupFromTheQueue(t *testing.T) {
 			require.NotNil(t, condition)
 			assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
 			assert.Contains(t, condition.Message, podcontract.RestoreFromGroupAnnotation)
+			assert.ElementsMatch(t, []string{"prefill", "decode"}, volume.kills())
 		})
 	}
 }
@@ -470,13 +484,15 @@ func liveRestoredCondition(t *testing.T, w *NodeController, pod *corev1.Pod) *co
 func TestRestoreFromMapGetsOneAttemptWithoutTheProxy(t *testing.T) {
 	pod := fanInRestorePod()
 	pod.Annotations[coldstartstatus.Annotation] = "not JSON"
+	pod.Spec.Volumes[0].EmptyDir.Medium = corev1.StorageMediumDefault
 	w := makeFanInController(t, pod, readyFanInSources())
-	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	volume := installFanInVolume(t, w)
 	w.config.Restore.DefaultRetryLimit = ptr.To(3)
 	var attempts atomic.Int32
 	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 		attempts.Add(1)
 		assert.True(t, req.WithoutProxy)
+		assert.True(t, req.WithoutRefreshEnvironment)
 		return executor.RestoreResult{}, errors.New("restore failed")
 	}
 
@@ -489,12 +505,15 @@ func TestRestoreFromMapGetsOneAttemptWithoutTheProxy(t *testing.T) {
 	live, err := w.clientset.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
 	require.NoError(t, err)
 	assert.NotContains(t, live.Annotations, retrystatus.Annotation)
+	assert.ElementsMatch(t, []string{"prefill", "decode"}, volume.kills())
+	assert.False(t, sawEventReason(w.clientset.(*fake.Clientset), controlVolumeOnDiskReason), "nothing secret is on the control volume")
 }
 
 func TestReconcileRestoreFromMapRestoresEachDestinationFromItsPodSnapshotConcurrently(t *testing.T) {
 	pod := fanInRestorePod()
 	sources := readyFanInSources()
 	w := makeFanInController(t, pod, sources)
+	volume := installFanInVolume(t, w)
 
 	started := make(chan executor.RestoreRequest, 2)
 	release := make(chan struct{})
@@ -502,15 +521,9 @@ func TestReconcileRestoreFromMapRestoresEachDestinationFromItsPodSnapshotConcurr
 		started <- req
 		<-release
 		if req.DestinationContainerName == "prefill" {
-			return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
+			return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 7}, nil
 		}
-		return executor.RestoreResult{PlaceholderHostPID: 101, RestoredPID: 1}, nil
-	}
-	sentinels := make(chan int, 2)
-	w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
-		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		sentinels <- pid
-		return nil
+		return executor.RestoreResult{PlaceholderHostPID: 200, RestoredPID: 8}, nil
 	}
 
 	done := make(chan bool, 1)
@@ -537,7 +550,8 @@ func TestReconcileRestoreFromMapRestoresEachDestinationFromItsPodSnapshotConcurr
 	assert.Equal(t, "content-decode", requests["decode"].ContentUID)
 	assert.Equal(t, "worker", requests["decode"].ArtifactContainerName)
 	assert.Equal(t, "decode-id", requests["decode"].ContainerID)
-	assert.ElementsMatch(t, []int{100, 101}, []int{<-sentinels, <-sentinels})
+	assert.Equal(t, "pid=7\n", volume.read("prefill", podcontract.RestoreCompleteFile))
+	assert.Equal(t, "pid=8\n", volume.read("decode", podcontract.RestoreCompleteFile))
 
 	payload := string(lastPodStatusApply(t, w).GetPatch())
 	assert.Contains(t, payload, `"status":"True"`)
@@ -561,27 +575,12 @@ func TestReconcileRestoreFromMapReportsAFailedDestination(t *testing.T) {
 	pod := fanInRestorePod()
 	sources := readyFanInSources()
 	w := makeFanInController(t, pod, sources)
-	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	volume := installFanInVolume(t, w)
 	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 		if req.DestinationContainerName == "decode" {
 			return executor.RestoreResult{}, errors.New("restore failed")
 		}
 		return executor.RestoreResult{PlaceholderHostPID: 100, RestoredPID: 1}, nil
-	}
-	var mu sync.Mutex
-	var written []string
-	w.writeRestoreSentinelFn = func(pid int, name string, _ []byte) error {
-		mu.Lock()
-		defer mu.Unlock()
-		written = append(written, name)
-		return nil
-	}
-	killed := 0
-	w.sendSignalFn = func(logr.Logger, int, syscall.Signal, string) error {
-		mu.Lock()
-		defer mu.Unlock()
-		killed++
-		return nil
 	}
 
 	requeue := w.reconcileRestorePod(context.Background(), pod)
@@ -591,15 +590,17 @@ func TestReconcileRestoreFromMapReportsAFailedDestination(t *testing.T) {
 	assert.Contains(t, payload, `"reason":"RestorePartiallySucceeded"`)
 	assert.Contains(t, payload, "Restored 1 of 2 destination containers from PodSnapshots snap-prefill (prefill), snap-decode (decode); "+
 		"not restored: decode: restore failed")
-	assert.ElementsMatch(t, []string{podcontract.RestoreCompleteFile, podcontract.RestoreFailedFile}, written)
-	assert.Equal(t, 1, killed, "only the failed destination's placeholder is killed")
+	assert.True(t, volume.holds("prefill", podcontract.RestoreCompleteFile))
+	assert.False(t, volume.holds("prefill", podcontract.RestoreFailedFile))
+	assert.Equal(t, string(podcontract.FormatAgentRestoreFailed()), volume.read("decode", podcontract.RestoreFailedFile))
+	assert.Equal(t, []string{"decode"}, volume.kills(), "only the failed destination's container is killed")
 }
 
 func TestReconcileRestoreFromMapReportsAllDestinationsFailed(t *testing.T) {
 	pod := fanInRestorePod()
 	sources := readyFanInSources()
 	w := makeFanInController(t, pod, sources)
-	w.runtime = &fakeRuntime{resolveContainerPID: 4242}
+	installFanInVolume(t, w)
 	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {
 		return executor.RestoreResult{}, errors.New(req.DestinationContainerName + " restore failed")
 	}
@@ -638,11 +639,9 @@ func TestReconcileRestoreFromMapRecoversEachDestinationOnItsOwn(t *testing.T) {
 	})
 	sources := readyFanInSources()
 	w := makeFanInController(t, pod, sources)
-	w.runtime = &containerPIDRuntime{fakeRuntime: &fakeRuntime{}, pids: map[string]int{"prefill-id": 100, "decode-id": 200}}
-	w.controlSentinelExistsFn = func(pid int, name string) (bool, error) {
-		assert.Equal(t, podcontract.RestoreCompleteFile, name)
-		return pid == 100, nil
-	}
+	volume := installFanInVolume(t, w)
+	volume.write("prefill", podcontract.RestoreClaimFile, claimedBy(podcontract.ControlFileOwnerAgent, "prefill-id"))
+	volume.write("prefill", podcontract.RestoreCompleteFile, "pid=7\n")
 	var mu sync.Mutex
 	var restored []string
 	w.restoreFn = func(_ context.Context, _ snapshotruntime.Runtime, _ logr.Logger, req executor.RestoreRequest, _ executor.RestoreMounter) (executor.RestoreResult, error) {

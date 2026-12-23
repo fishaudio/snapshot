@@ -1,0 +1,14 @@
+kind: Added
+body: |-
+  **A restore that will not run no longer keeps a restore-from-map Pod waiting.**
+  With `nvidia.com/restore-from-map`, the agent ends the containers of a restore
+  that failed, was refused, or whose `PodSnapshot`s were not ready within the new
+  `config.restore.snapshotWaitSeconds` (default 60, `0` waits without a limit),
+  and they start without it at once. A container that stops waiting on its own
+  claims itself with `restore-claim`, and the agent claims a container before it
+  restores into it or kills it, so a restore never runs beside a workload that
+  already started. `nvidia.com/Restored` tells these outcomes apart as
+  `RestoreSnapshotNotReady`, `RestoreEndedByWorkload`, and
+  `RestoreClaimedByWorkload`. See
+  [Wait for the Restore and Claim the Container](docs/reference/restore-pod-contract.md#wait-for-the-restore-and-claim-the-container).
+time: 2026-12-24T04:07:00Z

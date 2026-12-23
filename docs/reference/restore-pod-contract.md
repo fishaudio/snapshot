@@ -321,18 +321,22 @@ PodSnapshot, in the Pod's namespace, restores into that destination container.
   its name, and `SNAPSHOT_CONTROL_DIR`. Other containers start normally.
 
 The restore waits until every PodSnapshot is Ready and its snapshot is
-available, then restores all destinations in parallel. A PodSnapshot that
-failed, or that this node cannot run, ends the restore before any destination
-is restored. The `nvidia.com/Restored` condition reports the destinations
-together, with the same reasons as fan-out, and its messages name each
+available, then restores all destinations in parallel. The wait ends
+`config.restore.snapshotWaitSeconds` after the first destination container
+started (default 60). A PodSnapshot that failed, or that this node cannot run,
+ends the restore before any destination is restored. The `nvidia.com/Restored`
+condition reports the destinations together, and its messages name each
 destination's PodSnapshot. A Pod whose restore partially succeeded keeps the
 destinations that restored running; delete it to restore again.
 
 The destinations of such a Pod do not get the restore proxy, on any node. Each
-one runs its own command, which must wait for the restore as on
-[nodes without the restore proxy](#nodes-without-the-restore-proxy). The agent
-also turns off what needs the proxy or would start a second restore, and fails
-the restore of a Pod that asks for it:
+one runs its own command, which waits for the restore and starts the workload
+itself when none comes, as described in
+[Wait for the Restore and Claim the Container](#wait-for-the-restore-and-claim-the-container).
+A Pod gets one restore: a container that starts after it ended starts without
+one, and no annotation reopens a restore that was refused. The agent also turns
+off what needs the proxy or would start a second restore, and fails the restore
+of a Pod that asks for it:
 
 - `restore-from`, `restore-container-map`, or a
   [group restore](#group-restore-targets).
@@ -351,6 +355,11 @@ restored, err := podcontract.Build(pod, podcontract.Request{
     },
 }, options)
 ```
+
+With `EnableStartupGate`, the startup probe of these Pods reads
+`restore-complete` in `/snapshot-control`. A container that starts the workload
+without a restore never gets that file, so leave the gate off when the command
+does that.
 
 This example restores two PodSnapshots into one Pod, beside a sidecar that
 starts normally:
@@ -399,6 +408,66 @@ spec:
     - name: router
       image: router:latest
 ```
+
+### Wait for the Restore and Claim the Container
+
+The command of each destination watches two files in `SNAPSHOT_CONTROL_DIR`.
+For these Pods the agent writes them there, not in `/tmp/snapshot-status`, so
+they outlive the container:
+
+- `restore-complete`: the restore succeeded. The file holds the restored
+  process's PID, as on nodes without the restore proxy. Follow that process.
+- `restore-failed`: no restore is coming, or none any more. The agent writes
+  it, with the content `owner=agent`, when the restore fails, is refused, or
+  its snapshot is not ready in time, and then kills the container.
+
+A command that finds either file when it starts was started again after the
+Pod's restore, and starts the workload without one.
+
+A command that stops waiting on its own races the agent: if the agent begins the
+restore just then, two copies of the workload share the container's GPUs.
+`restore-claim`, in the same directory, settles the race. Whoever creates it
+first owns the container until the Pod is deleted.
+
+To give up waiting:
+
+1. Write `owner=workload` into a temporary file in the directory, and hard-link
+   it to `restore-claim` (`link(2)` or `linkat(2)`). Only the result of the link
+   decides: the link fails if anything has the name, and the claim is never seen
+   empty.
+2. If the link succeeded, write `restore-failed`, in any form without
+   `owner=agent`, and start the workload.
+3. If it failed because the file exists, read the claim. `owner=workload` is
+   yours, from an earlier container of the Pod: start the workload. Anything
+   else, including an empty or unreadable claim, is the agent's: keep waiting
+   for a result, with a limit of your own. Past that limit, write
+   `restore-failed` and exit, and the container's next start starts the
+   workload. The exit takes a restored process with it, so the limit must be
+   longer than a restore takes.
+
+Nobody removes, renames, or rewrites a claim. Its content is `key=value` lines:
+`owner` is `agent` or `workload`, the agent adds the container's runtime ID as
+`container`, and unknown keys are ignored.
+
+The agent keeps to the same rule:
+
+- It claims a container before it touches the container or its GPUs, and
+  restores only into a container whose claim it has just created. When it finds
+  its own claim without a result, as after an agent restart during a restore, it
+  ends the container instead of restoring again.
+- It kills a container only when the claim is its own, for that container.
+- It leaves a container that its workload claimed alone. When it cannot claim
+  the container for any other reason, it writes `restore-failed` unless a
+  result is there, and does not kill the container.
+
+`nvidia.com/Restored` turns `False` with one of these reasons, besides those of
+other restores, when no destination was restored:
+
+| Reason | Meaning |
+| --- | --- |
+| `RestoreSnapshotNotReady` | The PodSnapshots were not ready within `config.restore.snapshotWaitSeconds`. |
+| `RestoreClaimedByWorkload` | Every destination's own command claimed its container first. |
+| `RestoreEndedByWorkload` | Every destination's own command had written `restore-failed` before the agent began. |
 
 ## Nodes Without the Restore Proxy
 

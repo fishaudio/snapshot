@@ -106,6 +106,38 @@ For a pod group restore, a member that cannot use its store fails before it
 joins the attempt. Its Pod reports `StoreUnavailable`. A member that has
 already released can finish its post-restore action without the store.
 
+## A Restore Ends with `RestoreSnapshotNotReady`
+
+This applies to Pods with `nvidia.com/restore-from-map`. The Pod's
+`PodSnapshot`s were not ready to restore `config.restore.snapshotWaitSeconds`
+after its first destination container started: a `PodSnapshot` did not exist,
+was not Ready, or its snapshot was not published yet. The message ends with what
+the restore was still waiting for. The agent ended the restore, and the
+destination containers started without it. Nothing is wrong with the snapshot
+itself.
+
+```bash
+kubectl get pod <restore-pod> -n <ns> -o jsonpath='{.status.conditions[?(@.type=="nvidia.com/Restored")].message}'
+kubectl get podsnapshot -n <ns>
+```
+
+Create restore Pods after their `PodSnapshot`s are Ready, or raise the wait.
+The Pod does not restore later. Create a new one.
+
+## A Restore Ends with `RestoreEndedByWorkload` or `RestoreClaimedByWorkload`
+
+This applies to Pods with `nvidia.com/restore-from-map`. Every destination
+container's own command gave up waiting for the restore and started the workload
+without one before the agent began. See
+[Wait for the Restore and Claim the Container](../reference/restore-pod-contract.md#wait-for-the-restore-and-claim-the-container).
+The agent leaves such a container alone.
+
+The usual cause is a workload that waits for less time than the agent needs to
+begin, which includes `config.restore.snapshotWaitSeconds`. Make the workload
+wait longer. When only some destinations ended this way, the condition is
+`RestorePartiallySucceeded` or `RestoreFailed`, and its message lists them with
+the others.
+
 ## A Restarted Container Exits with Code 112 and `Restored` Turns `False`
 
 A destination container started again after its restore ended, and the agent

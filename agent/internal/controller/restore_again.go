@@ -54,8 +54,11 @@ func (w *NodeController) restartedDestinations(pod *corev1.Pod) []string {
 // cache shows the terminal condition. A restore in progress is never checked:
 // the Pod still has the previous restore's record, and restartedDestinations
 // would keep it in memory.
+//
+// A restore-from-map Pod is restored once: a container that starts later finds
+// the result on the control volume and starts without a restore.
 func (w *NodeController) containerRestarted(pod *corev1.Pod) bool {
-	if !w.restoreHandled(pod) && !isRestoreTerminal(pod) {
+	if usesRestoreClaim(pod) || !w.restoreHandled(pod) && !isRestoreTerminal(pod) {
 		return false
 	}
 	return len(w.restartedDestinations(pod)) > 0

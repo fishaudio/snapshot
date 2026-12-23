@@ -9,7 +9,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -221,6 +224,251 @@ func TestControlSentinelExistsWithoutControlDir(t *testing.T) {
 	}
 	if _, err := controlSentinelExists(procRoot, pid, "restore-complete"); err == nil {
 		t.Fatal("expected an error for a missing control mount")
+	}
+}
+
+func TestCreateControlFile(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	path := filepath.Join(controlDir, "restore-claim")
+
+	created, err := ContainerControlDirs{ProcRoot: procRoot}.Create(pid, "restore-claim", []byte("owner=agent\n"))
+	if err != nil || !created {
+		t.Fatalf("first claim: created %v, err %v", created, err)
+	}
+	if got := readControlFile(t, path); got != "owner=agent\n" {
+		t.Fatalf("claim holds %q", got)
+	}
+	info, err := os.Stat(path)
+	if err != nil || info.Mode().Perm() != 0o644 {
+		t.Fatalf("claim mode %v, err %v; the workload must be able to read it", info.Mode(), err)
+	}
+
+	// A second claim, by the agent or by the workload, finds the first.
+	created, err = ContainerControlDirs{ProcRoot: procRoot}.Create(pid, "restore-claim", []byte("owner=other\n"))
+	if err != nil || created {
+		t.Fatalf("second claim: created %v, err %v", created, err)
+	}
+	if _, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("the workload's exclusive create after the agent's: %v", err)
+	}
+	if got := readControlFile(t, path); got != "owner=agent\n" {
+		t.Fatalf("a lost claim changed the claim to %q", got)
+	}
+	assertOnlyEntries(t, controlDir, "restore-claim")
+}
+
+// assertOnlyEntries checks that dir holds exactly names: a claim leaves no
+// temporary file behind, won or lost.
+func assertOnlyEntries(t *testing.T, dir string, names ...string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for _, entry := range entries {
+		got = append(got, entry.Name())
+	}
+	if !slices.Equal(got, names) {
+		t.Fatalf("%s holds %q, want %q", dir, got, names)
+	}
+}
+
+// claimByLink claims path the way ContainerControlDirs.Create does, as a workload's
+// command would: the content in a temporary file, then a hard link.
+func claimByLink(path, contents string) (bool, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".workload-claim.*")
+	if err != nil {
+		return false, err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.WriteString(contents); err != nil {
+		_ = tmp.Close()
+		return false, err
+	}
+	if err := tmp.Close(); err != nil {
+		return false, err
+	}
+	if err := os.Link(tmp.Name(), path); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+// The workload claims first: the agent's claim finds it and changes nothing.
+func TestCreateControlFileAfterTheWorkload(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	path := filepath.Join(controlDir, "restore-claim")
+	if err := os.WriteFile(path, []byte("owner=workload\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := ContainerControlDirs{ProcRoot: procRoot}.Create(pid, "restore-claim", []byte("owner=agent\n"))
+
+	if err != nil || created {
+		t.Fatalf("created %v, err %v", created, err)
+	}
+	if got := readControlFile(t, path); got != "owner=workload\n" {
+		t.Fatalf("claim holds %q", got)
+	}
+	assertOnlyEntries(t, controlDir, "restore-claim")
+}
+
+// Whatever the workload put under the name is a claim the agent did not make,
+// and is never followed.
+func TestCreateControlFileNeverFollowsWhatIsThere(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	target := filepath.Join(t.TempDir(), "elsewhere")
+	if err := os.Symlink(target, filepath.Join(controlDir, "restore-claim")); err != nil {
+		t.Fatal(err)
+	}
+
+	created, err := ContainerControlDirs{ProcRoot: procRoot}.Create(pid, "restore-claim", []byte("owner=agent\n"))
+
+	if err != nil || created {
+		t.Fatalf("created %v, err %v", created, err)
+	}
+	if _, err := os.Lstat(target); !os.IsNotExist(err) {
+		t.Fatalf("the claim followed the symlink: %v", err)
+	}
+}
+
+// The agent and the workload race for the claim many times over: each time
+// exactly one of them creates it, and nobody ever reads it empty or cut short.
+func TestCreateControlFileHasOneWinner(t *testing.T) {
+	const agentClaim, workloadClaim = "owner=agent\ncontainer=abc123\n", "owner=workload\n"
+	for range 200 {
+		procRoot, pid, controlDir := fakeContainerControlDir(t)
+		path := filepath.Join(controlDir, "restore-claim")
+		var agentWon, workloadWon atomic.Int32
+		var racers, readers sync.WaitGroup
+		start, done := make(chan struct{}), make(chan struct{})
+		var seen sync.Map
+		for range 2 {
+			readers.Go(func() {
+				<-start
+				for {
+					select {
+					case <-done:
+						return
+					default:
+					}
+					if data, err := os.ReadFile(path); err == nil {
+						seen.Store(string(data), true)
+					}
+				}
+			})
+		}
+		for range 4 {
+			racers.Go(func() {
+				<-start
+				if created, err := (ContainerControlDirs{ProcRoot: procRoot}).Create(pid, "restore-claim", []byte(agentClaim)); err == nil && created {
+					agentWon.Add(1)
+				}
+			})
+			racers.Go(func() {
+				<-start
+				if created, err := claimByLink(path, workloadClaim); err == nil && created {
+					workloadWon.Add(1)
+				}
+			})
+		}
+		close(start)
+		racers.Wait()
+		close(done)
+		readers.Wait()
+		if winners := agentWon.Load() + workloadWon.Load(); winners != 1 {
+			t.Fatalf("%d racers created the claim, want 1", winners)
+		}
+		seen.Range(func(data, _ any) bool {
+			if data != agentClaim && data != workloadClaim {
+				t.Fatalf("a reader saw the claim as %q", data)
+			}
+			return true
+		})
+		assertOnlyEntries(t, controlDir, "restore-claim")
+	}
+}
+
+func TestCreateControlFileWithoutControlDir(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	if err := os.Remove(controlDir); err != nil {
+		t.Fatal(err)
+	}
+	created, err := ContainerControlDirs{ProcRoot: procRoot}.Create(pid, "restore-claim", nil)
+	if err == nil || created {
+		t.Fatalf("created %v, err %v; want an error for a missing control mount", created, err)
+	}
+	if _, err := (ContainerControlDirs{ProcRoot: procRoot}).Create(pid, "../restore-claim", nil); err == nil {
+		t.Fatal("expected an error for a name outside the control directory")
+	}
+}
+
+func readControlFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
+
+// Read tells a missing file from an empty one, and never follows what the
+// workload put in its place. Write replaces it.
+func TestContainerControlDirsReadAndWrite(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	dirs := ContainerControlDirs{ProcRoot: procRoot}
+	path := filepath.Join(controlDir, "restore-failed")
+
+	if data, err := dirs.Read(pid, "restore-failed"); err != nil || data != nil {
+		t.Fatalf("nothing there: got %q, %v", data, err)
+	}
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := dirs.Read(pid, "restore-failed"); err != nil || data == nil || len(data) != 0 {
+		t.Fatalf("empty file: got %#v, %v", data, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "anything"), path); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := dirs.Read(pid, "restore-failed"); err == nil || data != nil {
+		t.Fatalf("symlink: got %q, %v; want an error", data, err)
+	}
+
+	if err := dirs.Write(pid, "restore-failed", []byte("owner=agent\n")); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := dirs.Read(pid, "restore-failed"); err != nil || string(data) != "owner=agent\n" {
+		t.Fatalf("written: got %q, %v", data, err)
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode() != 0o644 {
+		t.Fatalf("mode %v, err %v; the workload must be able to read it", info.Mode(), err)
+	}
+	assertOnlyEntries(t, controlDir, "restore-failed")
+}
+
+func TestContainerControlDirsWithoutControlDir(t *testing.T) {
+	procRoot, pid, controlDir := fakeContainerControlDir(t)
+	dirs := ContainerControlDirs{ProcRoot: procRoot}
+	if _, err := dirs.Read(pid, "../restore-failed"); err == nil {
+		t.Fatal("expected an error for a name outside the control directory")
+	}
+	if err := os.Remove(controlDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := dirs.Read(pid, "restore-failed"); err == nil {
+		t.Fatal("expected a read error for a missing control mount")
+	}
+	if err := dirs.Write(pid, "restore-failed", nil); err == nil {
+		t.Fatal("expected a write error for a missing control mount")
 	}
 }
 

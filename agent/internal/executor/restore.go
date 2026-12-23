@@ -150,6 +150,9 @@ type RestoreRequest struct {
 	// WithoutProxy restores into a container whose PID 1 is its own command,
 	// on a node without the restore proxy. Otherwise PID 1 must be the proxy.
 	WithoutProxy bool
+	// WithoutRefreshEnvironment leaves podcontract.RefreshEnvironmentFile out,
+	// for a container whose workload does not read it.
+	WithoutRefreshEnvironment bool
 	// DecompressThreads is how many workers CRIU decodes compressed and zero
 	// pages with, from this agent's config. Nil keeps CRIU's default, 1.
 	DecompressThreads *int
@@ -319,6 +322,7 @@ func Restore(ctx context.Context, rt snapshotruntime.Runtime, log logr.Logger, r
 	// The first change to the destination, and before CRIU, so the file is
 	// there before the restored process runs.
 	switch {
+	case req.WithoutRefreshEnvironment:
 	case req.Group == nil:
 		err = writeRefreshEnvironmentFunc(snap.PlaceholderPID, snap.Process)
 	case req.GroupDestination == nil:

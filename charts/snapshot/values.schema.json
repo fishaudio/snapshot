@@ -49,6 +49,10 @@
             "defaultRetryLimit": {
               "type": "integer",
               "minimum": 0
+            },
+            "snapshotWaitSeconds": {
+              "type": "integer",
+              "minimum": 0
             }
           }
         },
