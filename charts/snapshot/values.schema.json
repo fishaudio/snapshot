@@ -143,6 +143,14 @@
       "properties": {
         "priorityClassName": {
           "type": "string"
+        },
+        "restoreProxy": {
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            }
+          }
         }
       }
     },

@@ -1,0 +1,8 @@
+kind: Added
+body: |-
+  `daemonset.restoreProxy.enabled: false` leaves the NRI socket out of the agent,
+  so the container runtime does not call it for every container created on the
+  node. Restores then run without the restore proxy. The default, `true`, is
+  unchanged. See
+  [Nodes Without the Restore Proxy](docs/reference/restore-pod-contract.md#nodes-without-the-restore-proxy).
+time: 2026-12-24T04:01:00Z
