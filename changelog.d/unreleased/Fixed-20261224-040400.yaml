@@ -1,0 +1,8 @@
+kind: Fixed
+body: |-
+  **The containers of one Pod can be checkpointed one after another.** A
+  checkpoint ends its container, and the next checkpoint of the same Pod read that
+  exit as a crash. It failed, and stopped every container still running, including
+  the one it was about to checkpoint. Exits of containers that another ready
+  checkpoint of the Pod captured are now ignored.
+time: 2026-12-24T04:04:00Z

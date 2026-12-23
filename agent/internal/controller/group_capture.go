@@ -1200,7 +1200,7 @@ func (w *memberCapture) resolveMemberSource(ctx context.Context, content *snapsh
 func (w *memberCapture) failMemberOnContainerExit(
 	ctx context.Context, content *snapshotv1alpha1.PodSnapshotContent, pod *corev1.Pod,
 ) (bool, error) {
-	failed := failedCheckpointContainer(pod)
+	failed := failedCheckpointContainer(pod, containersDumpedByOthers(w.contentIndexer, content, pod))
 	if failed == nil {
 		return false, nil
 	}
