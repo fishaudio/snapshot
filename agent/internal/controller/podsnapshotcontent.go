@@ -184,7 +184,7 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 	// state — including a sweep that SIGKILLs its containers. Only the owner may. A non-owner
 	// reading the source mid-dump would kill the container the owner is dumping, so it waits:
 	// ownership passes when the owner goes terminal.
-	chosen, err := captureOwnerForPod(w.contentIndexer, pod)
+	chosen, err := captureOwner(w.contentIndexer, &w.startedCaptures, pod)
 	if err != nil {
 		return err
 	}
@@ -200,6 +200,8 @@ func (w *NodeController) reconcileCapture(ctx context.Context, name string) erro
 		return nil
 	}
 	defer w.releaseStandaloneSourceClaim(ctx, claim, content, pod)
+	// The checkpoint claims the whole pod when it starts (attemptCheckpoint).
+	defer releaseCapturePod(&w.capturingContainers, pod.UID, content.Name)
 
 	// A checkpoint that started is never run again by an agent that does not
 	// remember starting it. That agent restarted, so it cannot know how far
@@ -479,6 +481,11 @@ func (w *NodeController) runCheckpoint(
 		if errors.Is(err, errContentSettled) {
 			return nil
 		}
+		// Its turn comes when the other checkpoint is done, which wakes this work order.
+		if errors.Is(err, errCapturePodBusy) {
+			logger.V(1).Info("Waiting for another checkpoint of the source pod", "error", err.Error())
+			return nil
+		}
 		if errors.Is(err, errReadCaptureState) {
 			return err
 		}
@@ -723,6 +730,9 @@ func (w *NodeController) attemptCheckpoint(
 		DumpWorthRepeating:   dumpWorthRepeating,
 		OnDumpRepeat:         onDumpRepeat,
 		RecordStarted: func(ctx context.Context) error {
+			if holder, claimed := claimCapturePod(&w.capturingContainers, pod.UID, content.Name); !claimed {
+				return fmt.Errorf("%w: PodSnapshotContent %v", errCapturePodBusy, holder)
+			}
 			return w.recordCaptureStarted(ctx, content, reportedContainerID(pod, containerName))
 		},
 	}

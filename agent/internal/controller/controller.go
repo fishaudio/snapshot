@@ -88,7 +88,8 @@ type NodeController struct {
 	// work order, which is enough across agents because exactly one agent runs per node.
 	captureQueue workqueue.TypedRateLimitingInterface[string]
 
-	// capturingContainers maps "<pod UID>/<container>" to the work order that is checkpointing it.
+	// capturingContainers maps "<pod UID>/<container>" to the work order that is checkpointing it,
+	// and "<pod UID>" to the one whose checkpoint has the whole pod (claimCapturePod).
 	capturingContainers sync.Map
 
 	// checkpointGates holds a *checkpointGate per work order, while the agent waits for its
@@ -2173,6 +2174,10 @@ func (w *NodeController) forgetContent(obj any) {
 		return
 	}
 	w.enqueueContent(obj)
+	// The same holds for a standalone work order: the pod's other captures waited for it.
+	if content, ok := contentFromInformerObj(obj); ok && hasCaptureSource(content) {
+		w.enqueueCaptureForPod(content.Spec.PodSnapshotRef.Namespace, content.Spec.Source.PodRef.Name)
+	}
 }
 
 // enqueueCaptureForSourcePod maps a source-pod event back to every work order naming that pod.

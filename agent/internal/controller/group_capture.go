@@ -1026,7 +1026,7 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 	// state — including a sweep that SIGKILLs its containers. Only the owner may. A non-owner
 	// reading the source mid-dump would kill the container the owner is dumping, so it waits:
 	// ownership passes when the owner goes terminal.
-	chosen, err := captureOwnerForPod(w.contentIndexer, pod)
+	chosen, err := captureOwner(w.contentIndexer, w.startedCaptures, pod)
 	if err != nil {
 		return err
 	}
@@ -1042,6 +1042,14 @@ func (w *memberCapture) Reconcile(ctx context.Context, content *snapshotv1alpha1
 		return w.waitForSource(ctx, content, member.deadline)
 	}
 	defer w.releaseSourceClaim(ctx, claim, content.Name, content.UID, pod)
+	// A member claims the whole pod before it joins: a refusal when it starts, as a standalone
+	// checkpoint gets, would fail the attempt for every member.
+	if holder, claimed := claimCapturePod(w.capturingContainers, pod.UID, content.Name); !claimed {
+		logger.V(1).Info("Another work order is checkpointing this source pod",
+			"pod", pod.Name, "container", containerName, "owner", holder)
+		return w.waitForSource(ctx, content, member.deadline)
+	}
+	defer releaseCapturePod(w.capturingContainers, pod.UID, content.Name)
 
 	if handled, err := w.failMemberOnContainerExit(ctx, content, pod); handled {
 		return err

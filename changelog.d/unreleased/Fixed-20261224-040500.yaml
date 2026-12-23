@@ -1,0 +1,9 @@
+kind: Fixed
+body: |-
+  **Two containers of one Pod are no longer checkpointed at the same time.** When
+  a second `PodSnapshot` of the same Pod arrived within the same second, its
+  checkpoint could begin while the first one ran. Containers that share `/dev/shm`
+  then collided in it, and one checkpoint could read the other's as a crash. The
+  agent now gives the source Pod to one checkpoint at a time, and the next one
+  starts once the first is recorded as done.
+time: 2026-12-24T04:05:00Z
