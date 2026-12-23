@@ -217,6 +217,10 @@ func TestPodGroupRestoreCreatorSkips(t *testing.T) {
 			delete(pod.Labels, "member")
 			return []client.Object{pod, snapshot}
 		}},
+		{"restore from several PodSnapshots", func(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
+			pod.Annotations[podcontract.RestoreFromMapAnnotation] = "main=standalone"
+			return []client.Object{pod, snapshot}
+		}},
 		{"terminating Pod", func(pod *corev1.Pod, snapshot *snapshotv1alpha1.PodGroupSnapshot) []client.Object {
 			now := metav1.Now()
 			pod.Finalizers = []string{"example.com/hold"}

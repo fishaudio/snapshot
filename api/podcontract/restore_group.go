@@ -38,8 +38,10 @@ type GroupRestoreDeclaration struct {
 // Pod. The container mapping is resolved separately, so a Pod with an invalid
 // mapping can still be recorded in its group.
 func ParseGroupRestoreDeclaration(annotations, labels map[string]string) (GroupRestoreDeclaration, error) {
-	if _, found := annotations[RestoreFromAnnotation]; found {
-		return GroupRestoreDeclaration{}, fmt.Errorf("a group restore Pod must not carry %s", RestoreFromAnnotation)
+	for _, key := range []string{RestoreFromAnnotation, RestoreFromMapAnnotation} {
+		if _, found := annotations[key]; found {
+			return GroupRestoreDeclaration{}, fmt.Errorf("a group restore Pod must not carry %s", key)
+		}
 	}
 	snapshot, err := groupSnapshotName(annotations[RestoreFromGroupAnnotation])
 	if err != nil {
@@ -142,7 +144,9 @@ func BuildGroupTarget(pod *corev1.Pod, request GroupTargetRequest, options Optio
 	if pod == nil {
 		return nil, fmt.Errorf("restore pod is nil")
 	}
-	for _, key := range []string{RestoreFromAnnotation, RestoreGroupUIDAnnotation, RestoreMatchInputsAnnotation} {
+	for _, key := range []string{
+		RestoreFromAnnotation, RestoreFromMapAnnotation, RestoreGroupUIDAnnotation, RestoreMatchInputsAnnotation,
+	} {
 		if _, found := pod.Annotations[key]; found {
 			return nil, fmt.Errorf("a group restore Pod must not carry %s when it is created", key)
 		}
@@ -269,7 +273,7 @@ func ClaimGroupTarget(pod *corev1.Pod, uid types.UID, mapping ContainerMapping) 
 	if pod == nil {
 		return nil, fmt.Errorf("restore pod is nil")
 	}
-	for _, key := range []string{RestoreGroupUIDAnnotation, RestoreFromAnnotation} {
+	for _, key := range []string{RestoreGroupUIDAnnotation, RestoreFromAnnotation, RestoreFromMapAnnotation} {
 		if _, found := pod.Annotations[key]; found {
 			return nil, fmt.Errorf("a group restore Pod to claim must not carry %s", key)
 		}
@@ -296,8 +300,10 @@ func RestoreGroupClaimOf(annotations map[string]string) (types.UID, bool, error)
 	if !found {
 		return "", false, nil
 	}
-	if _, standalone := annotations[RestoreFromAnnotation]; standalone {
-		return "", true, fmt.Errorf("a claimed group restore Pod must not carry %s", RestoreFromAnnotation)
+	for _, key := range []string{RestoreFromAnnotation, RestoreFromMapAnnotation} {
+		if _, standalone := annotations[key]; standalone {
+			return "", true, fmt.Errorf("a claimed group restore Pod must not carry %s", key)
+		}
 	}
 	if strings.TrimSpace(uid) == "" {
 		return "", true, fmt.Errorf("%s is empty", RestoreGroupUIDAnnotation)

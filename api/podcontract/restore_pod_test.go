@@ -5,6 +5,7 @@ package podcontract
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -715,5 +716,46 @@ func TestValidateRejectsSnapshotMappingDrift(t *testing.T) {
 	// A restore-from request does not match a restore-from-map Pod.
 	if err := Validate(valid, restoreRequest()); err == nil {
 		t.Fatal("Validate() accepted a restore-from-map Pod for a restore-from request")
+	}
+}
+
+func TestSnapshotMappingsRefuseRetriesAndColdStart(t *testing.T) {
+	for name, tc := range map[string]struct {
+		annotation, value string
+		refusal           string // empty when the Pod is accepted
+	}{
+		"no retries":        {RestoreRetryLimitAnnotation, "0", ""},
+		"retries":           {RestoreRetryLimitAnnotation, "2", "whose restores are not retried"},
+		"malformed retries": {RestoreRetryLimitAnnotation, "abc", "must be a non-negative integer"},
+		"negative retries":  {RestoreRetryLimitAnnotation, "-1", "must be a non-negative integer"},
+		"fail":              {RestoreFailurePolicyAnnotation, "fail", ""},
+		"cold start":        {RestoreFailurePolicyAnnotation, "cold-start", "cold-start cannot be combined"},
+		"unknown policy":    {RestoreFailurePolicyAnnotation, "cold_start", `must be "fail" or "cold-start"`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			refused := func(function string, err error) {
+				t.Helper()
+				if tc.refusal == "" {
+					if err != nil {
+						t.Errorf("%s() refused the Pod: %v", function, err)
+					}
+					return
+				}
+				if err == nil || !strings.Contains(err.Error(), tc.annotation) || !strings.Contains(err.Error(), tc.refusal) {
+					t.Errorf("%s() error = %v, want %q", function, err, tc.refusal)
+				}
+			}
+			pod := fanInPodFixture()
+			pod.Annotations[tc.annotation] = tc.value
+			_, err := Build(pod, fanInRequest(), Options{})
+			refused("Build", err)
+
+			shaped, err := Build(fanInPodFixture(), fanInRequest(), Options{})
+			if err != nil {
+				t.Fatalf("Build() failed: %v", err)
+			}
+			shaped.Annotations[tc.annotation] = tc.value
+			refused("Validate", Validate(shaped, fanInRequest()))
+		})
 	}
 }

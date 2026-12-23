@@ -103,6 +103,14 @@ func TestRequestedRestorePod(t *testing.T) {
 			podcontract.RestoreFromMapAnnotation:   "prefill=snap-prefill",
 			podcontract.RestoreFromGroupAnnotation: "group-a",
 		}, want: "cannot be combined"},
+		"restore-from-map and retries": {annotations: map[string]string{
+			podcontract.RestoreFromMapAnnotation:    "prefill=snap-prefill",
+			podcontract.RestoreRetryLimitAnnotation: "2",
+		}, want: "whose restores are not retried"},
+		"restore-from-map and a cold start": {annotations: map[string]string{
+			podcontract.RestoreFromMapAnnotation:       "prefill=snap-prefill",
+			podcontract.RestoreFailurePolicyAnnotation: "cold-start",
+		}, want: "cannot be combined"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var read []string

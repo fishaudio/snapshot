@@ -331,6 +331,29 @@ func validateSnapshotMappingAnnotation(annotations map[string]string, mappings [
 	if !sameMappings(annotated, mappings) {
 		return fmt.Errorf("%s does not match the requested restore mappings", RestoreFromMapAnnotation)
 	}
+	return rejectSnapshotMappingOptions(annotations)
+}
+
+// rejectSnapshotMappingOptions refuses what a Pod with SnapshotMappings cannot
+// ask for: a second attempt, or a cold start by the restore proxy it does not
+// get.
+func rejectSnapshotMappingOptions(annotations map[string]string) error {
+	limit, _, err := RestoreRetryLimitFromAnnotations(annotations)
+	if err != nil {
+		return err
+	}
+	if limit > 0 {
+		return fmt.Errorf("%s: %d cannot be combined with %s, whose restores are not retried",
+			RestoreRetryLimitAnnotation, limit, RestoreFromMapAnnotation)
+	}
+	policy, err := RestoreFailurePolicyFromAnnotations(annotations)
+	if err != nil {
+		return err
+	}
+	if policy != RestoreFailurePolicyFail {
+		return fmt.Errorf("%s: %s cannot be combined with %s",
+			RestoreFailurePolicyAnnotation, policy, RestoreFromMapAnnotation)
+	}
 	return nil
 }
 

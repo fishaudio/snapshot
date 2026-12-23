@@ -343,6 +343,33 @@ func TestRestoreStopsWaitingForThePodIP(t *testing.T) {
 	}
 }
 
+// The Pod can be deleted, and its waits forgotten, after the pass read it and
+// before the pass stores its wait. The pass that finds the Pod gone forgets the
+// wait itself: no later event would.
+func TestAPassThatFindsItsPodGoneForgetsItsWaitForThePodIP(t *testing.T) {
+	for name, gone := range map[string]func(cache.Indexer, *corev1.Pod){
+		"deleted":  func(indexer cache.Indexer, pod *corev1.Pod) { _ = indexer.Delete(pod) },
+		"replaced": func(indexer cache.Indexer, pod *corev1.Pod) { replaceCachedPod(nil, indexer, pod) },
+		"terminating": func(indexer cache.Indexer, pod *corev1.Pod) {
+			terminating := pod.DeepCopy()
+			terminating.DeletionTimestamp = &metav1.Time{Time: time.Now()}
+			_ = indexer.Update(terminating)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			w, pod, indexer := waitingTCPRestore(t, &sandboxReadyAfter{failures: math.MaxInt}, restorePodIPWaitTimeout)
+			gone(indexer, pod)
+			w.forgetRestorePod(pod)
+
+			_, err := w.waitForPodIP(t.Context(), pod)
+
+			require.ErrorContains(t, err, "the restore Pod changed")
+			_, waiting := w.podIPWaits.Load(string(pod.UID))
+			assert.False(t, waiting, "the wait of a Pod that is gone stays in memory")
+		})
+	}
+}
+
 func replaceCachedPod(_ context.CancelFunc, indexer cache.Indexer, pod *corev1.Pod) {
 	replacement := pod.DeepCopy()
 	replacement.UID = "replacement-uid"

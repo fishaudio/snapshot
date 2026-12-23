@@ -344,6 +344,8 @@ of a Pod that asks for it:
   `config.restore.defaultRetryLimit` does not apply.
 - `nvidia.com/restore-failure-policy: cold-start`.
 
+`podcontract.Build` and `podcontract.Validate` refuse such a Pod too.
+
 Go integrations set `Request.SnapshotMappings` instead of `SnapshotName`,
 `SourceContainer`, and `Mappings`:
 
@@ -579,6 +581,8 @@ restore declaration. The operator creates no attempt for that Pod.
 The declaration is malformed when:
 
 - The Pod also carries `nvidia.com/restore-from`.
+- The Pod also carries `nvidia.com/restore-from-map`. The reason is then
+  `RestoreFailed`, as for any [restore from several PodSnapshots](#restore-from-several-podsnapshots).
 - `nvidia.com/restore-from-group` is empty or gives an invalid object name.
 - `nvidia.com/restore-group-labels` is empty, contains an invalid label key,
   or includes the reserved `nvidia.com/podgroupsnapshot` label.

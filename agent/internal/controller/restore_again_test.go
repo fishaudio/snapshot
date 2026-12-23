@@ -126,6 +126,11 @@ func TestContainerRestarted(t *testing.T) {
 		setRestoredCondition(pod, corev1.ConditionFalse, podcontract.RestoreReasonInProgress)
 		return pod
 	}
+	fromMap := func(pod *corev1.Pod) *corev1.Pod {
+		delete(pod.Annotations, podcontract.RestoreFromAnnotation)
+		pod.Annotations[podcontract.RestoreFromMapAnnotation] = "main=snapshot-a"
+		return pod
+	}
 	tests := []struct {
 		name        string
 		pod         *corev1.Pod
@@ -154,6 +159,16 @@ func TestContainerRestarted(t *testing.T) {
 		{
 			name: "a restore in progress with the previous record on the Pod",
 			pod:  inProgress(endedRestorePod("main=first", "second")),
+		},
+		{
+			name: "a restore-from-map Pod whose container restarted",
+			pod:  fromMap(endedRestorePod("main=first", "second")),
+		},
+		{
+			name:        "a handled restore-from-map Pod that the cache still shows in progress",
+			pod:         inProgress(fromMap(endedRestorePod("main=first", "second"))),
+			inMemory:    map[string]string{"main": "first"},
+			wantHandled: true,
 		},
 	}
 

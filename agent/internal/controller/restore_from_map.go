@@ -25,28 +25,6 @@ func restoresFromMap(pod *corev1.Pod) bool {
 	return mapped
 }
 
-// checkRestoreFromMapOptions refuses what a restore-from-map Pod cannot ask
-// for. A Pod that asks for a pod group is refused with the annotation itself.
-func checkRestoreFromMapOptions(pod *corev1.Pod) error {
-	limit, _, err := podcontract.RestoreRetryLimitFromAnnotations(pod.Annotations)
-	if err != nil {
-		return err
-	}
-	if limit > 0 {
-		return fmt.Errorf("%s: %d cannot be combined with %s, whose restores are not retried",
-			podcontract.RestoreRetryLimitAnnotation, limit, podcontract.RestoreFromMapAnnotation)
-	}
-	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
-	if err != nil {
-		return err
-	}
-	if policy != podcontract.RestoreFailurePolicyFail {
-		return fmt.Errorf("%s: %s cannot be combined with %s",
-			podcontract.RestoreFailurePolicyAnnotation, policy, podcontract.RestoreFromMapAnnotation)
-	}
-	return nil
-}
-
 // restoreSource is one PodSnapshot of a restore-from-map Pod during preflight.
 type restoreSource struct {
 	// group holds the annotation entries that name this PodSnapshot.
@@ -67,9 +45,6 @@ func (w *NodeController) preflightRestoreFromMap(ctx context.Context, pod *corev
 	}
 	// The Pod is checked without any PodSnapshot, so one that breaks the
 	// contract fails before any API read.
-	if err := checkRestoreFromMapOptions(pod); err != nil {
-		return nil, err
-	}
 	if err := podcontract.Validate(pod, podcontract.Request{SnapshotMappings: snapshotMappings}); err != nil {
 		return nil, err
 	}

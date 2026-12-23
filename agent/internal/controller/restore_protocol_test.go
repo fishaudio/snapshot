@@ -15,6 +15,8 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/fake"
+	clientgotesting "k8s.io/client-go/testing"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -66,7 +68,49 @@ func TestAContainerThatStartsAgainInARestoredPodIsLeftAlone(t *testing.T) {
 			assert.Equal(t, podcontract.RestoreReasonSucceeded, condition.Reason)
 			assert.Empty(t, h.volume.kills())
 			assert.False(t, h.volume.holds("main", podcontract.RestoreFailedFile))
+			assertNoPodStatusWrite(t, h.w)
 		})
+	}
+}
+
+// The same holds after a restore that failed: the container that starts again
+// finds restore-failed and starts without a restore. The restore does not go
+// back in progress, whether this agent or one before it recorded the failure.
+func TestAContainerThatStartsAgainAfterAFailedRestoreIsLeftAlone(t *testing.T) {
+	for name, handled := range map[string]bool{"failed under this agent": true, "failed under an earlier agent": false} {
+		t.Run(name, func(t *testing.T) {
+			h := newClaimHarness(t) // which expects no restore
+			h.volume.write("main", podcontract.RestoreClaimFile, claimedBy(podcontract.ControlFileOwnerAgent, testContainerID))
+			h.volume.write("main", podcontract.RestoreFailedFile, string(podcontract.FormatAgentRestoreFailed()))
+			setRestoredCondition(h.pod, corev1.ConditionFalse, podcontract.RestoreReasonFailed)
+			h.pod.Annotations[podcontract.RestoreContainerIDsAnnotation] = "main=" + testContainerID
+			if handled {
+				h.w.keepRestoreRecord(h.pod, map[string]string{"main": testContainerID})
+			}
+			h.restart()
+			require.Equal(t, []string{"main"}, h.w.restartedDestinations(h.pod), "the container started again after the restore")
+
+			processQueuedRestorePod(t, h.w, h.pod)
+			processQueuedRestorePod(t, h.w, h.pod)
+
+			condition := liveRestoredCondition(t, h.w, h.pod)
+			require.NotNil(t, condition)
+			assert.Equal(t, podcontract.RestoreReasonFailed, condition.Reason)
+			assert.Empty(t, h.volume.kills())
+			assertNoPodStatusWrite(t, h.w)
+		})
+	}
+}
+
+// assertNoPodStatusWrite asserts that the agent wrote no Pod status, so the
+// Restored condition was not even set back in progress for a while. The
+// harness's own writes are updates, not patches.
+func assertNoPodStatusWrite(t *testing.T, w *NodeController) {
+	t.Helper()
+	for _, action := range w.clientset.(*fake.Clientset).Actions() {
+		if patch, ok := action.(clientgotesting.PatchAction); ok && patch.GetSubresource() == "status" {
+			t.Errorf("the agent wrote the Pod status: %s", patch.GetPatch())
+		}
 	}
 }
 

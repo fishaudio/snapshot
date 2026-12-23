@@ -174,6 +174,10 @@ type racePod struct {
 	hold chan struct{}
 	// claimAt, when set, delays the agent's claim until then.
 	claimAt time.Time
+	// agent ends when the node's agent stops; passes are its async passes.
+	agent     context.Context
+	stopAgent context.CancelFunc
+	passes    sync.WaitGroup
 }
 
 func newRacePod(t *testing.T) *racePod {
@@ -228,9 +232,11 @@ func (p *racePod) copyExecutable(from, name string) string {
 	return to
 }
 
-// installAgent points the agent at the Pod: its claim, read, sentinel and
-// kill operations reach the real control directory, through procRoot.
+// installAgent starts the agent and points it at the Pod: its claim, read,
+// sentinel and kill operations reach the real control directory, through
+// procRoot.
 func (p *racePod) installAgent() {
+	p.agent, p.stopAgent = context.WithCancel(context.Background())
 	w := p.h.w
 	w.runtime = &raceRuntime{fakeRuntime: &fakeRuntime{}, pod: p}
 	w.controlFiles = raceControlFiles{ContainerControlDirs: snapshotruntime.ContainerControlDirs{ProcRoot: p.procRoot}, pod: p}
@@ -459,6 +465,7 @@ func (p *racePod) restore(ctx context.Context, _ snapshotruntime.Runtime, _ logr
 		select {
 		case <-hold:
 		case <-ctx.Done():
+			return executor.RestoreResult{}, ctx.Err()
 		}
 	}
 	if c.ended() {
@@ -549,7 +556,7 @@ func (p *racePod) agentPass() *corev1.PodCondition {
 	p.mu.Unlock()
 	savePod(p.t, p.h.w, pod)
 	before := len(p.h.w.clientset.(*fake.Clientset).Actions())
-	processQueuedRestorePod(p.t, p.h.w, pod)
+	processQueuedRestorePodUntil(p.agent, p.t, p.h.w, pod)
 	condition := p.conditionSince(before)
 	if condition != nil {
 		p.mu.Lock()
@@ -585,14 +592,21 @@ func (p *racePod) conditionSince(before int) *corev1.PodCondition {
 
 func (p *racePod) agentPassAsync() <-chan *corev1.PodCondition {
 	out := make(chan *corev1.PodCondition, 1)
-	go func() { out <- p.agentPass() }()
+	p.passes.Go(func() { out <- p.agentPass() })
 	return out
 }
 
+// endAgent stops the agent and waits for its passes. A restore it is in ends
+// without a result, as when the agent's process ends.
+func (p *racePod) endAgent() {
+	p.stopAgent()
+	p.passes.Wait()
+}
+
 // agentRestart replaces the node's agent with a new one, with the Pod's
-// outcome not recorded: the restore looks in progress. The old agent is left
-// where it stopped.
+// outcome not recorded: the restore looks in progress.
 func (p *racePod) agentRestart() {
+	p.endAgent()
 	p.h = newClaimHarness(p.t)
 	p.installAgent()
 	p.mu.Lock()
@@ -618,6 +632,9 @@ func (p *racePod) check() {
 }
 
 func (p *racePod) close() {
+	// Before the containers and the directory go, which a pass still uses when
+	// the test ended early.
+	p.endAgent()
 	p.mu.Lock()
 	containers := slices.Clone(p.containers)
 	p.mu.Unlock()
@@ -853,16 +870,15 @@ func TestClaimRaceAgentFinishesDuringTheSecondWait(t *testing.T) {
 func TestClaimRaceAgentRestartsDuringItsRestore(t *testing.T) {
 	const wait = 5 * time.Second
 	p := newRacePod(t)
-	p.hold = make(chan struct{}) // never closed: the first agent is gone
+	p.hold = make(chan struct{}) // never closed: the first agent stops first
 	c1 := p.start(wait)
 	p.waitWaiting(c1)
 	_ = p.agentPassAsync()
 	p.waitEntered(c1)
-	require.True(t, p.claim().HeldByAgentFor(c1.id), "claim: %+v", p.claim())
 
-	// The first agent stays stopped inside its restore for the rest of the
-	// test; only the new one goes on.
 	p.agentRestart()
+	require.True(t, p.claim().HeldByAgentFor(c1.id), "claim: %+v", p.claim())
+	assert.NoFileExists(t, filepath.Join(p.control, podcontract.RestoreFailedFile), "the stopped agent leaves no result")
 	p.h.w.restoreFn = noRestoreExpected(t)
 	assertRestoreReason(t, p.agentPass(), podcontract.RestoreReasonFailed)
 	assert.Contains(t, []int{112, 137}, c1.exit(t, raceWait), "restore-failed, then the kill")

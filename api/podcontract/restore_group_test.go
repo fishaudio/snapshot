@@ -101,6 +101,9 @@ func TestParseGroupRestoreDeclarationRejectsMalformedIdentity(t *testing.T) {
 			RestoreFromGroupAnnotation + " must name a PodGroupSnapshot"},
 		{"standalone declaration", func(p *corev1.Pod) { p.Annotations[RestoreFromAnnotation] = "standalone" },
 			"must not carry " + RestoreFromAnnotation},
+		{"restore from several PodSnapshots", func(p *corev1.Pod) {
+			p.Annotations[RestoreFromMapAnnotation] = "server=standalone"
+		}, "must not carry " + RestoreFromMapAnnotation},
 		{"empty list", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "" },
 			RestoreGroupLabelsAnnotation + ` must name a label key, got ""`},
 		{"empty key", func(p *corev1.Pod) { p.Annotations[RestoreGroupLabelsAnnotation] = "example.com/replica," },
@@ -252,6 +255,9 @@ func TestBuildGroupTargetRefusesWithoutMutating(t *testing.T) {
 		{"standalone", func(p *corev1.Pod, _ *GroupTargetRequest) {
 			p.Annotations = map[string]string{RestoreFromAnnotation: "plain"}
 		}},
+		{"restore from several PodSnapshots", func(p *corev1.Pod, _ *GroupTargetRequest) {
+			p.Annotations = map[string]string{RestoreFromMapAnnotation: "server=plain"}
+		}},
 		{"claimed", func(p *corev1.Pod, _ *GroupTargetRequest) {
 			p.Annotations = map[string]string{RestoreGroupUIDAnnotation: "uid"}
 		}},
@@ -365,7 +371,7 @@ func TestClaimGroupTargetRejectsInvalidInputs(t *testing.T) {
 	if _, err := ClaimGroupTarget(pod, "attempt", mapping); err == nil {
 		t.Error("claim accepted a Pod without the group probe")
 	}
-	for _, annotation := range []string{RestoreFromAnnotation, RestoreGroupUIDAnnotation} {
+	for _, annotation := range []string{RestoreFromAnnotation, RestoreFromMapAnnotation, RestoreGroupUIDAnnotation} {
 		pod := builtGroupTarget(t)
 		pod.Annotations[annotation] = ""
 		if _, err := ClaimGroupTarget(pod, "attempt", mapping); err == nil || !strings.Contains(err.Error(), annotation) {
@@ -386,9 +392,11 @@ func TestRestoreGroupClaimOf(t *testing.T) {
 	if _, found, err := RestoreGroupClaimOf(ann); !found || err == nil {
 		t.Fatal("empty claim was accepted")
 	}
-	ann[RestoreGroupUIDAnnotation] = "attempt"
-	ann[RestoreFromAnnotation] = "standalone"
-	if _, found, err := RestoreGroupClaimOf(ann); !found || err == nil {
-		t.Fatal("claim was accepted alongside a standalone declaration")
+	for _, standalone := range []string{RestoreFromAnnotation, RestoreFromMapAnnotation} {
+		ann := map[string]string{RestoreGroupUIDAnnotation: "attempt", standalone: "server=standalone"}
+		uid, found, err := RestoreGroupClaimOf(ann)
+		if uid != "" || !found || err == nil || !strings.Contains(err.Error(), "must not carry "+standalone) {
+			t.Errorf("claim alongside %s = %q, %t, %v", standalone, uid, found, err)
+		}
 	}
 }

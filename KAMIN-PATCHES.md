@@ -22,6 +22,7 @@ Status as of 2026-12-24.
 | 1 | `5e9e5ccd` | restore one Pod's containers from several PodSnapshots (`nvidia.com/restore-from-map`) | not covered |
 | 6, 7, 8 | `dbcc21f9`, `15b65078`, `dc8d5a3f` | end a restore that will not run, tell the outcomes apart, and claim a container before touching it | other mechanisms for other Pods, see below |
 | 9 | `cec8458b` | restore only into a container started with the snapshot's inputs (`nvidia.com/restore-match-inputs`) | not covered |
+| 1, 2 | `fix(api,agent): reject restore-from-map in group restore and tighten guards` | corrections to patches 1 and 2, and to the race tests of 8. Listed by title: a commit cannot name itself | as above |
 | 12, 13 | none | PageBroker CustomStorage per Pod, and no MIG devices in PageBroker | **left out**, see [Patches left out](#patches-left-out) |
 
 ## What must not be mixed
@@ -278,7 +279,8 @@ Commit `6104bf20`, as proposed in
   that finds none asks again every 100 ms, for at most 5 s from the Pod's first
   wait, without writing conditions or events. Before a restore with a sandbox's
   IP the agent checks that the destination container belongs to that sandbox.
-  Host-network Pods and vCluster tenants wait for the API as before.
+  Host-network Pods and vCluster tenants wait for the API as before. A pass that
+  finds its Pod deleted or replaced forgets the wait.
 - **Why**: the preflight waited for `status.podIP`, which kubelet sets at its
   next relist, up to a second later, and on a node without NRI nothing requeued
   the Pod until the next status update. Both add directly to restore time.
@@ -309,9 +311,9 @@ Commit `5e9e5ccd`.
   |---|---|
   | restore proxy | never injected and never looked for, on any node |
   | `config.restore.defaultRetryLimit` | does not apply |
-  | `nvidia.com/restore-retry-limit` above 0, or malformed | the restore is refused |
-  | `nvidia.com/restore-failure-policy: cold-start` | the restore is refused; a cold start record on the Pod is ignored |
-  | the annotations of a Pod group restore | the restore is refused, whether or not the agent restores groups |
+  | `nvidia.com/restore-retry-limit` above 0, or malformed | the restore is refused, and `podcontract.Validate` refuses the Pod |
+  | `nvidia.com/restore-failure-policy` other than `fail` | the same; a cold start record on the Pod is ignored |
+  | the annotations of a Pod group restore | the restore is refused, whether or not the agent restores groups; `podcontract`'s group functions refuse the Pod, so the operator never takes it into a group |
   | restoring again after a container restart | off |
   | `refresh-environment` in the control directory | not written: nothing reads it, and it can hold Secret values |
 
@@ -480,8 +482,10 @@ naming the binary.
     go test -count=1 -run ClaimRacesAWorkload ./internal/runtime/
   ```
 
-  Each takes about 10 seconds. `KAMIN_CLAIM_RACE_DIR` puts the first one's
-  directories on a given filesystem.
+  The first takes about 10 seconds. The second takes about 30: it runs the
+  entrypoint 300 times against the agent's claim alone, and each side must win at
+  least once. `KAMIN_CLAIM_RACE_DIR` puts the first one's directories on a given
+  filesystem.
 - **On a GPU node**: build a static test binary,
   `CGO_ENABLED=0 go test -c -tags kamin_claim_race -o claim-race.test ./internal/controller/`,
   and take `/kamin-entrypoint` out of the image the restore Pods use. Run both in

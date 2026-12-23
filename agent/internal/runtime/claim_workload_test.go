@@ -36,16 +36,16 @@ func TestClaimRacesAWorkloadThatGivesUpWaiting(t *testing.T) {
 	for round := range rounds {
 		dir := t.TempDir()
 		cmd := exec.Command(bin, "run", "--mode", "restore", "--control-dir", dir,
-			"--restore-timeout", "20ms", "--poll-interval", "1ms", "--stop-timeout", "1s",
+			"--restore-timeout", "50ms", "--poll-interval", "1ms", "--stop-timeout", "1s",
 			"--", "/bin/sh", "-c", `echo ran > "$0/app-ran"`, dir)
 		cmd.Env = []string{}
 		if err := cmd.Start(); err != nil {
 			t.Fatal(err)
 		}
 		// The entrypoint marks the container once it starts waiting; claim
-		// somewhere between 10 ms before and 10 ms after its deadline.
+		// somewhere between 25 ms before and 25 ms after its deadline.
 		waitFor(t, filepath.Join(dir, ".kamin-restore-attempted"))
-		time.Sleep(time.Duration(10000+rand.IntN(20000)) * time.Microsecond)
+		time.Sleep(time.Duration(25000+rand.IntN(50000)) * time.Microsecond)
 
 		control, err := os.Open(dir)
 		if err != nil {
@@ -88,6 +88,9 @@ func TestClaimRacesAWorkloadThatGivesUpWaiting(t *testing.T) {
 		}
 	}
 	t.Logf("rounds=%d agentWon=%d workloadWon=%d", rounds, agentWon, workloadWon)
+	if agentWon == 0 || workloadWon == 0 {
+		t.Errorf("only one side ever won (agent %d, workload %d of %d): the race was not run", agentWon, workloadWon, rounds)
+	}
 }
 
 func waitFor(t *testing.T, path string) {

@@ -473,13 +473,20 @@ func multiRestorePod() *corev1.Pod {
 
 func processQueuedRestorePod(t *testing.T, w *NodeController, pod *corev1.Pod) {
 	t.Helper()
+	processQueuedRestorePodUntil(context.Background(), t, w, pod)
+}
+
+// processQueuedRestorePodUntil is processQueuedRestorePod by an agent that
+// stops when ctx ends.
+func processQueuedRestorePodUntil(ctx context.Context, t *testing.T, w *NodeController, pod *corev1.Pod) {
+	t.Helper()
 	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 	require.NoError(t, indexer.Add(pod))
 	w.restorePodLister = corev1listers.NewPodLister(indexer)
 	w.restoreQueue.Add(client.ObjectKeyFromObject(pod))
 	item, shutdown := w.restoreQueue.Get()
 	require.False(t, shutdown)
-	w.processRestoreQueueItem(context.Background(), item)
+	w.processRestoreQueueItem(ctx, item)
 }
 
 func restoredPodCondition(pod *corev1.Pod) *corev1.PodCondition {

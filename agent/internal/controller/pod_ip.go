@@ -90,6 +90,8 @@ func (w *NodeController) waitForPodIP(ctx context.Context, pod *corev1.Pod) (res
 		}
 		current, err := w.restorePodLister.Pods(pod.Namespace).Get(pod.Name)
 		if err != nil || current.UID != pod.UID || current.DeletionTimestamp != nil {
+			// forgetRestorePod may have run before this pass stored the wait.
+			w.podIPWaits.Delete(uid)
 			return resolvedPodIP{}, errors.New("the restore Pod changed while its pass waited for its IP address")
 		}
 		if current.Status.PodIP != "" {
