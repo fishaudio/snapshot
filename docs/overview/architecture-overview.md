@@ -80,7 +80,8 @@ binding in `status.boundSnapshotContentName`; both objects share one `Ready` /
 result onto the snapshot.
 
 For single-Pod restore, the Pod names a `PodSnapshot` in its namespace with
-`nvidia.com/restore-from`. See the
+`nvidia.com/restore-from`, or one per destination container with
+`nvidia.com/restore-from-map`. See the
 [Restore Pod Contract](../reference/restore-pod-contract.md). The agent reports
 progress on the `nvidia.com/Restored` Pod condition.
 

@@ -215,6 +215,12 @@ func dropsArgs(nriVersion string) bool {
 // workload from scratch in a container the agent is about to restore into.
 func (p *Plugin) CreateContainer(ctx context.Context, pod *api.PodSandbox, ctr *api.Container) (*api.ContainerAdjustment, []*api.ContainerUpdate, error) {
 	annotations := pod.GetAnnotations()
+	// The containers of a restore-from-map Pod run their own entrypoint, which
+	// waits for the restore and starts the workload itself when there is none.
+	// The proxy would keep it from starting.
+	if _, mapped := annotations[podcontract.RestoreFromMapAnnotation]; mapped {
+		return nil, nil, nil
+	}
 	_, standalone := annotations[podcontract.RestoreFromAnnotation]
 	_, group := annotations[podcontract.RestoreFromGroupAnnotation]
 	_, claimed := annotations[podcontract.RestoreGroupUIDAnnotation]

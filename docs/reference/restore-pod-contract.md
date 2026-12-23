@@ -305,6 +305,101 @@ every attempt and the waits between them. A container that stops during an
 attempt ends the restore. How retries work is in
 [Restore Retry](../design/restore-retry/README.md).
 
+## Restore from Several PodSnapshots
+
+A PodSnapshot checkpoints one container. To restore several containers of one
+Pod from different PodSnapshots, such as the prefill and decode containers of a
+disaggregated serving unit, set `nvidia.com/restore-from-map` instead of
+`restore-from`. Its value is a comma-separated list of
+`destination=snapshot` pairs: the checkpointed container of each named
+PodSnapshot, in the Pod's namespace, restores into that destination container.
+
+- Each destination appears once. Two destinations may name the same
+  PodSnapshot, which restores it into both.
+- The map names at most 8 destinations (`podcontract.MaxSnapshotMappings`).
+- Each destination needs the `snapshot-control` mount with `subPath` equal to
+  its name, and `SNAPSHOT_CONTROL_DIR`. Other containers start normally.
+
+The restore waits until every PodSnapshot is Ready and its snapshot is
+available, then restores all destinations in parallel. A PodSnapshot that
+failed, or that this node cannot run, ends the restore before any destination
+is restored. The `nvidia.com/Restored` condition reports the destinations
+together, with the same reasons as fan-out, and its messages name each
+destination's PodSnapshot. A Pod whose restore partially succeeded keeps the
+destinations that restored running; delete it to restore again.
+
+The destinations of such a Pod do not get the restore proxy, on any node. Each
+one runs its own command, which must wait for the restore as on
+[nodes without the restore proxy](#nodes-without-the-restore-proxy). The agent
+also turns off what needs the proxy or would start a second restore, and fails
+the restore of a Pod that asks for it:
+
+- `restore-from`, `restore-container-map`, or a
+  [group restore](#group-restore-targets).
+- `nvidia.com/restore-retry-limit` above 0. The agent's
+  `config.restore.defaultRetryLimit` does not apply.
+- `nvidia.com/restore-failure-policy: cold-start`.
+
+Go integrations set `Request.SnapshotMappings` instead of `SnapshotName`,
+`SourceContainer`, and `Mappings`:
+
+```go
+restored, err := podcontract.Build(pod, podcontract.Request{
+    SnapshotMappings: []podcontract.SnapshotMapping{
+        {Destination: "prefill", SnapshotName: "prefill-snapshot"},
+        {Destination: "decode", SnapshotName: "decode-snapshot"},
+    },
+}, options)
+```
+
+This example restores two PodSnapshots into one Pod, beside a sidecar that
+starts normally:
+
+```yaml
+apiVersion: v1
+kind: Pod
+metadata:
+  name: restored-prefill-decode
+  annotations:
+    nvidia.com/restore-from-map: decode=decode-snapshot,prefill=prefill-snapshot
+spec:
+  volumes:
+    - name: snapshot-control
+      emptyDir: {}
+  containers:
+    - name: prefill
+      image: worker:latest
+      securityContext:
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/block-iouring.json
+      # Waits for the restore, then follows the restored process.
+      command: ["/app/entrypoint", "/app/worker", "--role=prefill"]
+      env:
+        - name: SNAPSHOT_CONTROL_DIR
+          value: /snapshot-control
+      volumeMounts:
+        - name: snapshot-control
+          mountPath: /snapshot-control
+          subPath: prefill
+    - name: decode
+      image: worker:latest
+      securityContext:
+        seccompProfile:
+          type: Localhost
+          localhostProfile: profiles/block-iouring.json
+      command: ["/app/entrypoint", "/app/worker", "--role=decode"]
+      env:
+        - name: SNAPSHOT_CONTROL_DIR
+          value: /snapshot-control
+      volumeMounts:
+        - name: snapshot-control
+          mountPath: /snapshot-control
+          subPath: decode
+    - name: router
+      image: router:latest
+```
+
 ## Nodes Without the Restore Proxy
 
 On a node whose container runtime has no NRI, or NRI older than v0.10

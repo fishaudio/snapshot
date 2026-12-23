@@ -141,6 +141,11 @@ Every mapping source must match the one container captured by the
 same-name single-container restore remains unchanged. Unrelated platform
 annotations are preserved.
 
+To restore containers from different `PodSnapshot`s, omit `--snapshot` and set
+[`nvidia.com/restore-from-map`](restore-pod-contract.md#restore-from-several-podsnapshots)
+in the manifest. `snapshotctl` checks that each named `PodSnapshot` exists and
+checkpoints one container, and prints their names separated by commas.
+
 ## Notes
 
 - observe restore progress through the pod's `Restored` status condition,

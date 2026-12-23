@@ -241,6 +241,11 @@ type restorePlan struct {
 	// postRestoreAction is the checkpoint's lifecycle.postRestore action, or
 	// nil.
 	postRestoreAction *snapshotv1alpha1.PostRestoreAction
+	// sources holds one plan per PodSnapshot of a restore-from-map Pod, each
+	// with the destinations that restore from it. mappings then lists every
+	// destination of the Pod, and artifact and postRestore are unset; use
+	// sourceFor. It is empty for a restore-from Pod.
+	sources []*restorePlan
 }
 
 type restoreResultState int
@@ -254,7 +259,10 @@ const (
 
 type restoreResult struct {
 	destination string
-	state       restoreResultState
+	// snapshot names the PodSnapshot of a restore-from-map destination. It is
+	// empty for a restore-from Pod, which has one PodSnapshot.
+	snapshot string
+	state    restoreResultState
 	// reason explains a failed or incompatible outcome.
 	reason string
 	// containerID is the container the restore ran in, empty when the
@@ -465,7 +473,12 @@ func (w *NodeController) Run(ctx context.Context) error {
 	w.log.Info("Starting snapshot node controller",
 		"node", w.config.NodeName,
 		"restore_from_annotation", podcontract.RestoreFromAnnotation,
+		"restore_from_map_annotation", podcontract.RestoreFromMapAnnotation,
 	)
+	if limit := w.config.Restore.ResolveRetryLimit(); limit > 0 {
+		w.log.Info("The default restore retry limit does not apply to restore Pods with the map annotation; they get one attempt",
+			"default_retry_limit", limit, "annotation", podcontract.RestoreFromMapAnnotation)
+	}
 
 	w.log.Info("Watching pods cluster-wide (all namespaces)")
 
@@ -687,12 +700,11 @@ func (w *NodeController) restorePodRequested(pod *corev1.Pod) bool {
 	if pod.Spec.NodeName != w.config.NodeName {
 		return false
 	}
-	_, requested := pod.Annotations[podcontract.RestoreFromAnnotation]
-	return requested
+	return podcontract.RestoreRequested(pod.Annotations)
 }
 
 func (w *NodeController) groupTargetRelevant(pod *corev1.Pod) bool {
-	return w.podGroups != nil && pod.Spec.NodeName == w.config.NodeName && isGroupRestorePod(pod)
+	return w.podGroups != nil && !restoresFromMap(pod) && pod.Spec.NodeName == w.config.NodeName && isGroupRestorePod(pod)
 }
 
 func (w *NodeController) restorePodRelevant(pod *corev1.Pod) bool {
@@ -783,7 +795,8 @@ func (w *NodeController) processRestoreQueueItem(ctx context.Context, key client
 		requeue = w.groupRestore.Reconcile(ctx, pod)
 		return
 	}
-	if _, standalone := pod.Annotations[podcontract.RestoreFromAnnotation]; !standalone && isGroupRestorePod(pod) {
+	// A restore-from-map Pod that also asks for a pod group is refused in preflight.
+	if !podcontract.RestoreRequested(pod.Annotations) && isGroupRestorePod(pod) {
 		claim := ktypes.UID(pod.Annotations[podcontract.RestoreGroupUIDAnnotation])
 		_, err := w.groupStatus.SetFinalizer(ctx, pod, targetstatus.Fence{UID: pod.UID, Attempt: claim}, restorePodFinalizer, false)
 		if err != nil && !apierrors.IsNotFound(err) && !errors.Is(err, targetstatus.ErrReplaced) {
@@ -893,6 +906,9 @@ func (w *NodeController) reconcileRestorePod(ctx context.Context, pod *corev1.Po
 // bound PodSnapshotContent, and the node-local artifact. Restore execution is
 // entered only when this method returns a complete artifact.
 func (w *NodeController) preflightRestore(ctx context.Context, pod *corev1.Pod) (*restorePlan, error) {
+	if _, mapped := pod.Annotations[podcontract.RestoreFromMapAnnotation]; mapped {
+		return w.preflightRestoreFromMap(ctx, pod)
+	}
 	snapshot, err := w.getPodSnapshotFromPod(ctx, pod)
 	if err != nil {
 		return nil, err
@@ -960,6 +976,11 @@ func (w *NodeController) getPodSnapshotFromPod(ctx context.Context, pod *corev1.
 	if err != nil {
 		return nil, err
 	}
+	return w.getPodSnapshot(ctx, pod, snapshotName)
+}
+
+// getPodSnapshot reads a PodSnapshot that pod restores from, in its namespace.
+func (w *NodeController) getPodSnapshot(ctx context.Context, pod *corev1.Pod, snapshotName string) (*snapshotv1alpha1.PodSnapshot, error) {
 	snapshot := &snapshotv1alpha1.PodSnapshot{}
 	key := client.ObjectKey{Namespace: pod.Namespace, Name: snapshotName}
 	if err := w.client.Get(ctx, key, snapshot); err != nil {
@@ -1040,10 +1061,22 @@ func validatePodSnapshotContentForRestore(content *snapshotv1alpha1.PodSnapshotC
 // captured container, which the PodSnapshot's spec names. That spec is set at
 // creation and immutable, so this works while the snapshot is still being
 // taken. A PodSnapshot with no source pod names no container, so the bound
-// PodSnapshotContent is read for it. It checks nothing else: the restore
-// itself still runs the full preflight, including the bound
+// PodSnapshotContent is read for it. A restore-from-map Pod names its
+// destinations itself, so it needs no API read. It checks nothing else: the
+// restore itself still runs the full preflight, including the bound
 // PodSnapshotContent.
 func (w *NodeController) RestoreDestinations(ctx context.Context, pod *corev1.Pod) ([]string, error) {
+	if _, mapped := pod.Annotations[podcontract.RestoreFromMapAnnotation]; mapped {
+		snapshotMappings, err := podcontract.SnapshotMappingsFromAnnotations(pod.Annotations)
+		if err != nil {
+			return nil, err
+		}
+		destinations := make([]string, 0, len(snapshotMappings))
+		for _, mapping := range snapshotMappings {
+			destinations = append(destinations, mapping.Destination)
+		}
+		return destinations, nil
+	}
 	if _, declared := pod.Annotations[podcontract.RestoreFromGroupAnnotation]; declared {
 		if w.podGroups == nil {
 			return nil, errors.New("cannot restore a pod group member: pod groups are disabled on this agent")
@@ -1142,7 +1175,7 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 	// or a retry is due. Each worker then checks its completion sentinel before
 	// considering a CRIU replay.
 	restoreStarted := restoreInProgress(pod)
-	message := fmt.Sprintf("Restoring %d destination container(s) from PodSnapshot %s", len(plan.mappings), plan.artifact.SnapshotName)
+	message := fmt.Sprintf("Restoring %d destination container(s) from %s", len(plan.mappings), plan.from())
 	// Every Pod update starts a pass, so a pass that only waits must leave the
 	// condition as the last one wrote it. Rewriting it unchanged still fences
 	// the dispatch below.
@@ -1184,6 +1217,9 @@ func (w *NodeController) restorePodContainers(ctx context.Context, pod *corev1.P
 		})
 	}
 	workers.Wait()
+	for i := range results {
+		results[i].snapshot = plan.snapshotOf(results[i].destination)
+	}
 
 	w.startPassColdStarts(ctx, pod, results)
 	return w.recordRestoreResults(ctx, pod, plan.artifact, results)
@@ -1221,6 +1257,9 @@ type restoreTally struct {
 	coldStarted []string
 	// coldStartFailures are those whose cold start could not start.
 	coldStartFailures []coldStartFailure
+	// snapshotMappings names the PodSnapshot of each destination of a
+	// restore-from-map Pod. It is empty for a restore-from Pod.
+	snapshotMappings []podcontract.SnapshotMapping
 }
 
 type restoreVerdict struct {
@@ -1230,10 +1269,15 @@ type restoreVerdict struct {
 }
 
 // recordRestoreResults publishes the aggregate Pod outcome after every worker
-// in the current pass has returned.
+// in the current pass has returned. artifact is nil for a restore-from-map
+// Pod, whose results name their own PodSnapshots.
 func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.Pod, artifact *restoreArtifact, results []restoreResult) bool {
+	snapshotName := ""
+	if artifact != nil {
+		snapshotName = artifact.SnapshotName
+	}
 	tally := tallyRestoreResults(results)
-	verdict := tally.verdict(artifact.SnapshotName)
+	verdict := tally.verdict(snapshotName)
 	if len(tally.pending) != 0 {
 		// Kubelet updates can race a long restore. The aggregate only updates
 		// the progress message; the next pass computes it again if this write fails.
@@ -1252,6 +1296,10 @@ func (w *NodeController) recordRestoreResults(ctx context.Context, pod *corev1.P
 func tallyRestoreResults(results []restoreResult) restoreTally {
 	tally := restoreTally{total: len(results)}
 	for _, result := range results {
+		if result.snapshot != "" {
+			tally.snapshotMappings = append(tally.snapshotMappings,
+				podcontract.SnapshotMapping{Destination: result.destination, SnapshotName: result.snapshot})
+		}
 		switch result.state {
 		case restoreResultSucceeded:
 			tally.succeeded = append(tally.succeeded, result.destination)
@@ -1269,7 +1317,13 @@ func tallyRestoreResults(results []restoreResult) restoreTally {
 			tally.incompatible = append(tally.incompatible, result.destination)
 			tally.tallyColdStart(result)
 			reason := result.reason
-			if len(results) > 1 {
+			switch {
+			case result.snapshot != "":
+				// The refusal message names no PodSnapshot, so each reason does.
+				reason = fmt.Sprintf("%s: %s", describeSnapshotMappings([]podcontract.SnapshotMapping{
+					{Destination: result.destination, SnapshotName: result.snapshot},
+				}), reason)
+			case len(results) > 1:
 				reason = fmt.Sprintf("%s: %s", result.destination, reason)
 			}
 			tally.incompatibilityReasons = append(tally.incompatibilityReasons, reason)
@@ -1318,6 +1372,7 @@ func (t restoreTally) withColdStart(verdict restoreVerdict) restoreVerdict {
 }
 
 func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
+	from := t.from(snapshotName)
 	switch {
 	case len(t.pending) != 0:
 		return restoreVerdict{
@@ -1329,8 +1384,8 @@ func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 		return restoreVerdict{
 			status: corev1.ConditionTrue,
 			reason: podcontract.RestoreReasonSucceeded,
-			message: fmt.Sprintf("Restored %d destination container(s) from PodSnapshot %s: %s",
-				len(t.succeeded), snapshotName, strings.Join(t.succeeded, ", ")),
+			message: fmt.Sprintf("Restored %d destination container(s) from %s: %s",
+				len(t.succeeded), from, strings.Join(t.succeeded, ", ")),
 		}
 	case len(t.succeeded) != 0:
 		// Causes can contain commas, so entries are separated by semicolons.
@@ -1338,8 +1393,8 @@ func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 		return restoreVerdict{
 			status: corev1.ConditionFalse,
 			reason: podcontract.RestoreReasonPartiallySucceeded,
-			message: fmt.Sprintf("Restored %d of %d destination containers from PodSnapshot %s; not restored: %s",
-				len(t.succeeded), t.total, snapshotName, strings.Join(notRestored, "; ")),
+			message: fmt.Sprintf("Restored %d of %d destination containers from %s; not restored: %s",
+				len(t.succeeded), t.total, from, strings.Join(notRestored, "; ")),
 		}
 	case len(t.failed) == 0:
 		return restoreVerdict{
@@ -1351,15 +1406,15 @@ func (t restoreTally) outcomeVerdict(snapshotName string) restoreVerdict {
 		return restoreVerdict{
 			status: corev1.ConditionFalse,
 			reason: podcontract.RestoreReasonFailed,
-			message: fmt.Sprintf("Restore failed for %d destination container(s) and refused %d incompatible destination(s) from PodSnapshot %s: %s",
-				len(t.failed), len(t.incompatible), snapshotName, strings.Join(t.failureReasons, "; ")),
+			message: fmt.Sprintf("Restore failed for %d destination container(s) and refused %d incompatible destination(s) from %s: %s",
+				len(t.failed), len(t.incompatible), from, strings.Join(t.failureReasons, "; ")),
 		}
 	default:
 		return restoreVerdict{
 			status: corev1.ConditionFalse,
 			reason: podcontract.RestoreReasonFailed,
-			message: fmt.Sprintf("Restore failed for all %d destination container(s) from PodSnapshot %s: %s",
-				len(t.failed), snapshotName, strings.Join(t.failureReasons, "; ")),
+			message: fmt.Sprintf("Restore failed for all %d destination container(s) from %s: %s",
+				len(t.failed), from, strings.Join(t.failureReasons, "; ")),
 		}
 	}
 }
@@ -1374,11 +1429,20 @@ func (t restoreTally) progressMessage(snapshotName string) string {
 	}
 	counts = append(counts, fmt.Sprintf("%d pending", len(t.pending)))
 
-	return fmt.Sprintf("Restore from PodSnapshot %s remains in progress: %s (%s)",
-		snapshotName,
+	return fmt.Sprintf("Restore from %s remains in progress: %s (%s)",
+		t.from(snapshotName),
 		strings.Join(counts, ", "),
 		strings.Join(t.pending, ", "),
 	)
+}
+
+// from names what the pass restores from: snapshotName for a restore-from Pod,
+// or each destination's PodSnapshot for a restore-from-map Pod.
+func (t restoreTally) from(snapshotName string) string {
+	if len(t.snapshotMappings) != 0 {
+		return describeSnapshotMappings(t.snapshotMappings)
+	}
+	return "PodSnapshot " + snapshotName
 }
 
 // restoreDestination resolves and restores one destination independently of
@@ -1409,7 +1473,7 @@ func (w *NodeController) restoreDestinationOnce(
 	destination, podKey string,
 	restoreStarted bool,
 ) restoreResult {
-	artifact := plan.artifact
+	artifact := plan.sourceFor(destination).artifact
 	result := restoreResult{destination: destination, state: restoreResultPending}
 	containerID, _ := w.resolveRestoreContainerID(ctx, pod, destination, podKey)
 	if containerID == "" {
@@ -1417,7 +1481,7 @@ func (w *NodeController) restoreDestinationOnce(
 	}
 	result.containerID = containerID
 	record, _ := podcontract.RestoreContainerIDsFromAnnotations(pod.Annotations)
-	reason, skip, err := w.notRestoredAgain(ctx, plan.postRestoreAction, record[destination], containerID)
+	reason, skip, err := w.notRestoredAgain(ctx, plan.sourceFor(destination).postRestoreAction, record[destination], containerID)
 	if err == nil && !skip {
 		// The agent writes restore-complete here itself before it records the container.
 		reason, skip, err = w.earlierRestoreResult(ctx, record[destination], containerID, podcontract.RestoreFailedFile)
@@ -1553,7 +1617,7 @@ func (w *NodeController) runRestore(ctx context.Context, pod *corev1.Pod, plan *
 	op.announceAttempt(ctx, record)
 
 	// Emitted only here, so a recovered restore that never reruns stays silent.
-	if source := restoreSourceMessage(plan.artifact); source != "" {
+	if source := restoreSourceMessage(op.artifact); source != "" {
 		op.log.Info("Restore source selected", "source", source)
 		emitPodEvent(ctx, w.clientset, op.log, pod, snapshotEventComponent, corev1.EventTypeNormal, restoreSourceSelectedReason, source)
 	}
@@ -1657,13 +1721,14 @@ func (w *NodeController) newRestoreOperation(
 	startedAt time.Time,
 ) *restoreOperation {
 	podKey := fmt.Sprintf("%s/%s", pod.Namespace, pod.Name)
-	artifact := plan.artifact
+	source := plan.sourceFor(destination)
+	artifact := source.artifact
 	return &restoreOperation{
 		controller:        w,
 		pod:               pod,
 		artifact:          artifact,
-		postRestore:       plan.postRestore,
-		postRestorePeriod: plan.postRestorePeriod,
+		postRestore:       source.postRestore,
+		postRestorePeriod: source.postRestorePeriod,
 		skipCompatCheck:   plan.skipCompatCheck,
 		destination:       destination,
 		containerID:       containerID,
@@ -1687,7 +1752,7 @@ func (op *restoreOperation) executeRestore(ctx context.Context) (executor.Restor
 		ArtifactContainerName:       op.artifact.SourceContainerName,
 		DestinationContainerName:    op.destination,
 		SkipCompatCheck:             op.skipCompatCheck,
-		WithoutProxy:                w.withoutProxy,
+		WithoutProxy:                w.withoutProxy || restoresFromMap(op.pod),
 		Clientset:                   w.clientset,
 		CustomStorageAvailable:      w.config.CustomStorageAvailable,
 		PageBrokerControlSocketPath: w.config.PageBroker.ControlSocketPath,
@@ -1882,9 +1947,9 @@ func (w *NodeController) removeRestoreFinalizerWithEvent(ctx context.Context, po
 
 // standaloneRestoreRequest identifies the restore that produced a verdict.
 type standaloneRestoreRequest struct {
-	uid               ktypes.UID
-	snapshot, mapping string
-	skipCompatibility bool
+	uid                        ktypes.UID
+	snapshot, mapping, fromMap string
+	skipCompatibility          bool
 }
 
 func restoreRequestOf(pod *corev1.Pod) standaloneRestoreRequest {
@@ -1892,12 +1957,15 @@ func restoreRequestOf(pod *corev1.Pod) standaloneRestoreRequest {
 		uid:               pod.UID,
 		snapshot:          pod.Annotations[podcontract.RestoreFromAnnotation],
 		mapping:           pod.Annotations[podcontract.RestoreContainerMapAnnotation],
+		fromMap:           pod.Annotations[podcontract.RestoreFromMapAnnotation],
 		skipCompatibility: podcontract.SkipCompatCheckFromAnnotations(pod.Annotations),
 	}
 }
 
 func (r standaloneRestoreRequest) matches(pod *corev1.Pod) bool {
-	return !isGroupRestorePod(pod) && r == restoreRequestOf(pod)
+	// A restore-from-map Pod that also asks for a pod group is refused, so the
+	// refusal has to reach it.
+	return (restoresFromMap(pod) || !isGroupRestorePod(pod)) && r == restoreRequestOf(pod)
 }
 
 type restoreCompletion struct {
@@ -2092,6 +2160,9 @@ func (w *NodeController) handleRestorePreflightError(ctx context.Context, pod *c
 	if refusal := preflightRefusalOf(cause); refusal != nil {
 		if requeue, handled := w.coldStartAfterRefusal(ctx, pod, refusal); handled {
 			return requeue
+		}
+		if source := restoreSourceOf(cause); source != "" {
+			return w.refuseRestoreFromMap(ctx, pod, refusal.incompatible, source)
 		}
 		return w.refuseRestore(ctx, pod, refusal.incompatible)
 	}

@@ -29,8 +29,12 @@ const agentRestartedBeforeColdStart = "the agent restarted before the cold start
 // record it cannot read. That container may run its own command, or soon will, so
 // no restore goes into it. It reads the record, not the text of the condition. An
 // unreadable record gives true, because the safe answer is to not restore into a
-// container that may run.
+// container that may run. A restore-from-map Pod never cold starts in place, so
+// a record on it says nothing.
 func podColdStarted(pod *corev1.Pod) bool {
+	if restoresFromMap(pod) {
+		return false
+	}
 	status, err := coldstartstatus.Parse(pod)
 	if err != nil {
 		return true

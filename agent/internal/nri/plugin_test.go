@@ -144,6 +144,39 @@ func TestCreateContainerKeepsContainerCommandAsProxyArguments(t *testing.T) {
 	}
 }
 
+// A restore-from-map Pod's containers keep their own command, which waits for
+// the restore. Annotations of a pod group on it do not fail the container: the
+// restore controller refuses that Pod.
+func TestCreateContainerLeavesRestoreFromMapPodsAlone(t *testing.T) {
+	for name, annotations := range map[string]map[string]string{
+		"restore-from-map": {podcontract.RestoreFromMapAnnotation: "prefill=snap-prefill,decode=snap-decode"},
+		"with a pod group's claim": {
+			podcontract.RestoreFromMapAnnotation:  "prefill=snap-prefill",
+			podcontract.RestoreGroupUIDAnnotation: "group-uid",
+		},
+		"with a pod group": {
+			podcontract.RestoreFromMapAnnotation:   "prefill=snap-prefill",
+			podcontract.RestoreFromGroupAnnotation: "group-a",
+		},
+		"with restore-from": {
+			podcontract.RestoreFromMapAnnotation: "prefill=snap-prefill",
+			podcontract.RestoreFromAnnotation:    "snap-prefill",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			restorer := &fakeRestorer{destinations: []string{"prefill", "decode"}}
+			p, root := testPlugin(t, restorer)
+
+			adjust, _, err := p.CreateContainer(context.Background(), restoreSandbox(annotations), &api.Container{Name: "prefill"})
+
+			require.NoError(t, err)
+			assert.Nil(t, adjust)
+			assert.Zero(t, restorer.calls)
+			assert.NoFileExists(t, filepath.Join(root, "pod-uid", "prefill", podcontract.RestoreProxyBinaryName))
+		})
+	}
+}
+
 func TestCreateContainerPassesPodIdentityToRestorer(t *testing.T) {
 	t.Run("plain cluster", func(t *testing.T) {
 		annotations := map[string]string{

@@ -164,8 +164,13 @@ func (op *restoreOperation) forgetAttempts() {
 }
 
 // retryLimit is the Pod's nvidia.com/restore-retry-limit, or the agent's
-// restore.defaultRetryLimit when the Pod sets none.
+// restore.defaultRetryLimit when the Pod sets none. A restore-from-map Pod
+// gets one attempt: its preflight refuses a limit of its own, and the agent's
+// default does not apply to it.
 func (op *restoreOperation) retryLimit() (int, error) {
+	if restoresFromMap(op.pod) {
+		return 0, nil
+	}
 	limit, found, err := podcontract.RestoreRetryLimitFromAnnotations(op.pod.Annotations)
 	if err != nil || found {
 		return limit, err

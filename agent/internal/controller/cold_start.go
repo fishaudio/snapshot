@@ -358,6 +358,9 @@ func (w *NodeController) endHeldRestore(ctx context.Context, pod *corev1.Pod, de
 // coldStartAfterRefusal cold starts the destinations of a refused Pod, if it asked.
 // It returns handled=false when none can.
 func (w *NodeController) coldStartAfterRefusal(ctx context.Context, pod *corev1.Pod, refusal *preflightRefusalError) (requeue, handled bool) {
+	if restoresFromMap(pod) {
+		return false, false
+	}
 	plan, incompatible := refusal.plan, refusal.incompatible
 	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(pod.Annotations)
 	if err != nil {
@@ -439,8 +442,12 @@ func (op *restoreOperation) failOrHold(ctx context.Context, restoreErr error) er
 
 // holdForColdStart returns the hold, or nil when the restore ends the old way.
 // A Pod that asked and cannot get one gets an event. releasable is false for a
-// refused destination: its placeholder keeps running.
+// refused destination: its placeholder keeps running. A restore-from-map Pod
+// has no restore proxy to run the command, so it is never held.
 func (op *restoreOperation) holdForColdStart(ctx context.Context, restoreErr error, releasable bool) *heldForColdStartError {
+	if restoresFromMap(op.pod) {
+		return nil
+	}
 	policy, err := podcontract.RestoreFailurePolicyFromAnnotations(op.pod.Annotations)
 	if err != nil {
 		op.log.Error(err, "Using the default restore failure policy")

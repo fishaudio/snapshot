@@ -1,0 +1,10 @@
+kind: Added
+body: |-
+  **One Pod can restore its containers from several PodSnapshots.** A Pod sets
+  `nvidia.com/restore-from-map` to comma-separated `destination=snapshot` pairs,
+  at most 8, instead of `nvidia.com/restore-from`. Every destination restores in
+  parallel from its own `PodSnapshot`. Such a Pod gets one restore, without the
+  restore proxy, retries, a cold start in place, or a pod group: its containers
+  run an entrypoint of their own that waits for the restore. See
+  [Restore from Several PodSnapshots](docs/reference/restore-pod-contract.md#restore-from-several-podsnapshots).
+time: 2026-12-24T04:06:00Z
