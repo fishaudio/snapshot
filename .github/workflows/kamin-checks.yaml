@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+# Fork-only: checks for pull requests to the fork's kamin/* branches, and for
+# kamin/main itself. Upstream's ci.yml runs only for main and release branches,
+# so without this a change to kamin/main would reach a release with no unit
+# test run.
+#
+#   Go              gofmt, make test (api, coordinator, agent and operator) and
+#                   make build, as ci.yml's test and build jobs
+#   Helm chart      helm lint and the chart's unit tests, as ci.yml's helm-test
+#                   job
+#
+# KAMIN-PATCHES.md lists the fork's patches.
+name: kamin checks
+
+on:
+  pull_request:
+    branches: ['kamin/**']
+  push:
+    branches: [kamin/main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kamin-checks-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go unit tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27.5"
+          cache: true
+          cache-dependency-path: |
+            **/go.sum
+            go.work.sum
+      - name: gofmt
+        run: |
+          set -euo pipefail
+          unformatted="$(gofmt -l api coordinator agent operator)"
+          if [ -n "${unformatted}" ]; then
+            echo "::error::not gofmt-formatted: ${unformatted}"
+            exit 1
+          fi
+      - run: make test
+      - run: make build
+
+  chart:
+    name: Helm chart
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The version ci.yml's helm-test job installs.
+      - run: helm plugin install https://github.com/helm-unittest/helm-unittest --version 1.3.0
+      - run: helm lint charts/snapshot/
+      - run: helm unittest charts/snapshot/
