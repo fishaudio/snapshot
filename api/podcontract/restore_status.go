@@ -79,6 +79,20 @@ const (
 	// RestoreReasonStoreUnavailable marks a restore refused before any I/O
 	// because the SnapshotStore of the snapshot cannot be used on the node.
 	RestoreReasonStoreUnavailable = "StoreUnavailable"
+	// RestoreReasonSnapshotNotReady marks a restore the agent ended, with no
+	// destination restored, because its PodSnapshots were not ready to restore
+	// within config.restore.snapshotWaitSeconds. Nothing was restored, and
+	// nothing about the snapshots failed.
+	RestoreReasonSnapshotNotReady = "RestoreSnapshotNotReady"
+	// RestoreReasonEndedByWorkload marks a restore that did not run because
+	// the workload of every destination container had already given up on it
+	// and started without one: each held a restore-failed its workload wrote.
+	RestoreReasonEndedByWorkload = "RestoreEndedByWorkload"
+	// RestoreReasonClaimedByWorkload marks a restore that did not run because
+	// the workload of every destination container claimed its container
+	// first, with restore-claim, to start without a restore. The agent left
+	// those containers alone.
+	RestoreReasonClaimedByWorkload = "RestoreClaimedByWorkload"
 )
 
 // ClassifyRestoreOutcome returns the public restore outcome represented by Pod
@@ -96,7 +110,8 @@ func ClassifyRestoreOutcome(conditions []corev1.PodCondition) RestoreOutcome {
 			return RestoreOutcomeUnknown
 		}
 		switch condition.Reason {
-		case RestoreReasonFailed, RestoreReasonIncompatible, RestoreReasonStoreUnavailable:
+		case RestoreReasonFailed, RestoreReasonIncompatible, RestoreReasonStoreUnavailable,
+			RestoreReasonSnapshotNotReady, RestoreReasonEndedByWorkload, RestoreReasonClaimedByWorkload:
 			return RestoreOutcomeFailed
 		case RestoreReasonPartiallySucceeded:
 			return RestoreOutcomePartiallySucceeded

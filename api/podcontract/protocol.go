@@ -147,13 +147,59 @@ const (
 	// RestoreCompleteFile is written by the Snapshot agent in
 	// StatusDirPath when restore has completed and the workload may
 	// resume. Its contents are key=value lines built by FormatRestoreComplete;
-	// workloads that only gate on the file's existence may ignore them.
+	// workloads that only gate on the file's existence may ignore them. For a
+	// Pod with RestoreFromMapAnnotation the agent writes it in
+	// SnapshotControlMountPath instead, where it outlives the container.
 	RestoreCompleteFile = "restore-complete"
 
 	// RestoreFailedFile is written by the Snapshot agent in StatusDirPath
 	// before it kills a destination container whose restore failed. The failing
 	// container never acts on it.
+	//
+	// For a Pod with RestoreFromMapAnnotation the file is in
+	// SnapshotControlMountPath, and says that no restore is coming, or none any
+	// more: the restore failed, or was ended without running because it was
+	// refused or its snapshot was not ready in time. The agent never restores
+	// into a container whose control directory holds it, whoever wrote it. What
+	// the agent writes into it is FormatAgentRestoreFailed; anything else came
+	// from the workload, which may write it before it starts without a restore.
 	RestoreFailedFile = "restore-failed"
+
+	// ControlFileOwnerKey names who wrote a control file, in its key=value
+	// lines.
+	ControlFileOwnerKey = "owner"
+
+	// ControlFileOwnerAgent is the owner of a control file the Snapshot agent
+	// wrote.
+	ControlFileOwnerAgent = "agent"
+
+	// ControlFileOwnerWorkload is the owner of a control file a destination
+	// container's own command wrote.
+	ControlFileOwnerWorkload = "workload"
+
+	// RestoreClaimFile decides, in a Pod with RestoreFromMapAnnotation, who
+	// starts a destination container: the Snapshot agent, with a restore, or
+	// the container's own command, without one. Whoever creates it first in
+	// SnapshotControlMountPath owns the container. It is created whole: its
+	// content is written to a temporary file in the same directory, which is
+	// then hard-linked to this name (linkat(2)); the link fails if the name
+	// exists, so it decides the claim as an exclusive create would, and the
+	// file is never seen empty. Nobody removes or rewrites it, so it outlives
+	// the container's restarts.
+	//
+	// The agent creates it before it touches a destination container or its
+	// GPUs for a restore, and restores only into a container whose claim it
+	// has just created. It never kills a container unless the claim is its own,
+	// for that same container. A command that starts the workload itself when
+	// no restore comes creates the claim before it does, and starts the
+	// workload only if it created it; otherwise it waits for
+	// RestoreCompleteFile or RestoreFailedFile. Its contents are key=value
+	// lines built by FormatRestoreClaim.
+	RestoreClaimFile = "restore-claim"
+
+	// RestoreClaimContainerKey names, in a claim the agent created, the
+	// runtime ID of the container it claimed, without the runtime's scheme.
+	RestoreClaimContainerKey = "container"
 
 	// ColdStartFile is an empty file the Snapshot agent writes in
 	// StatusDirPath to tell a destination container's restore proxy to
@@ -204,7 +250,7 @@ const (
 // act as Snapshot's own signal.
 func IsReservedControlFile(name string) bool {
 	switch name {
-	case RestoreCompleteFile, RestoreFailedFile, ColdStartFile, RefreshEnvironmentFile,
+	case RestoreCompleteFile, RestoreFailedFile, RestoreClaimFile, ColdStartFile, RefreshEnvironmentFile,
 		RestoreProxyBinaryName, CUDAJobFileName:
 		return true
 	}
@@ -313,6 +359,98 @@ func ParseRestoreComplete(data []byte) (RestoreComplete, error) {
 		return RestoreComplete{}, fmt.Errorf("%s has no %s", RestoreCompleteFile, RestoreCompletePIDKey)
 	}
 	return rc, nil
+}
+
+// RestoreClaim is the content of RestoreClaimFile.
+type RestoreClaim struct {
+	// Owner is ControlFileOwnerAgent or ControlFileOwnerWorkload.
+	Owner string
+	// ContainerID is the runtime ID of the container the agent claimed. A
+	// workload's claim leaves it empty: it is for the container it runs in.
+	ContainerID string
+}
+
+// HeldByAgentFor reports whether the claim is the agent's, for the container
+// with runtime ID containerID.
+func (c RestoreClaim) HeldByAgentFor(containerID string) bool {
+	return c.Owner == ControlFileOwnerAgent && containerID != "" && c.ContainerID == containerID
+}
+
+// FormatRestoreClaim renders the content of RestoreClaimFile.
+func FormatRestoreClaim(c RestoreClaim) []byte {
+	content := ControlFileOwnerKey + "=" + c.Owner + "\n"
+	if c.ContainerID != "" {
+		content += RestoreClaimContainerKey + "=" + c.ContainerID + "\n"
+	}
+	return []byte(content)
+}
+
+// ParseRestoreClaim reads the content of RestoreClaimFile. Keys and values
+// are trimmed of spaces, and unknown keys are ignored so either side can add
+// fields without breaking older readers. A claim whose owner is missing, or
+// is neither ControlFileOwnerAgent nor ControlFileOwnerWorkload, does not
+// parse: its creator may still be writing it, or stopped before it did, or
+// speaks another protocol.
+func ParseRestoreClaim(data []byte) (RestoreClaim, error) {
+	var c RestoreClaim
+	seen := map[string]bool{}
+	for line := range strings.Lines(string(data)) {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		key, value, ok := cutControlLine(line)
+		if !ok {
+			return RestoreClaim{}, fmt.Errorf("invalid %s line %q: expected key=value", RestoreClaimFile, line)
+		}
+		if key != ControlFileOwnerKey && key != RestoreClaimContainerKey {
+			continue
+		}
+		if seen[key] {
+			return RestoreClaim{}, fmt.Errorf("duplicate %s key %q", RestoreClaimFile, key)
+		}
+		seen[key] = true
+		if key == ControlFileOwnerKey {
+			c.Owner = value
+		} else {
+			c.ContainerID = value
+		}
+	}
+	switch c.Owner {
+	case ControlFileOwnerAgent, ControlFileOwnerWorkload:
+		return c, nil
+	case "":
+		return RestoreClaim{}, fmt.Errorf("%s has no %s", RestoreClaimFile, ControlFileOwnerKey)
+	default:
+		return RestoreClaim{}, fmt.Errorf("%s has an unknown %s %q", RestoreClaimFile, ControlFileOwnerKey, c.Owner)
+	}
+}
+
+// cutControlLine splits a key=value line of a control file, trimming spaces
+// around the key and the value.
+func cutControlLine(line string) (key, value string, ok bool) {
+	key, value, ok = strings.Cut(line, "=")
+	return strings.TrimSpace(key), strings.TrimSpace(value), ok
+}
+
+// FormatAgentRestoreFailed renders what the agent writes into
+// RestoreFailedFile: it names the agent as its owner, so the agent can tell a
+// restore it ended itself from one the workload gave up on.
+func FormatAgentRestoreFailed() []byte {
+	return []byte(ControlFileOwnerKey + "=" + ControlFileOwnerAgent + "\n")
+}
+
+// RestoreFailedByAgent reports whether the content of RestoreFailedFile names
+// the agent as its owner. Workloads write it in any form, so lines that are
+// not key=value are skipped rather than rejected.
+func RestoreFailedByAgent(data []byte) bool {
+	for line := range strings.Lines(string(data)) {
+		key, value, ok := cutControlLine(line)
+		if ok && key == ControlFileOwnerKey {
+			return value == ControlFileOwnerAgent
+		}
+	}
+	return false
 }
 
 // ContainerMapping maps the one captured source container to a restore

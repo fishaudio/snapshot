@@ -247,7 +247,7 @@ func ValidateGroupTarget(pod *corev1.Pod, mapping ContainerMapping) error {
 		return err
 	}
 	destinations := []string{mapping.Destination}
-	if err := validateRestoreDestinations(&pod.Spec, destinations); err != nil {
+	if err := validateRestoreDestinations(&pod.Spec, destinations, StatusDirPath); err != nil {
 		return err
 	}
 	return validateCanonicalDestinations(&pod.Spec, destinations, Options{EnableStartupGate: true},

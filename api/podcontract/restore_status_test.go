@@ -61,6 +61,21 @@ func TestClassifyRestoreOutcome(t *testing.T) {
 			want:       RestoreOutcomeFailed,
 		},
 		{
+			name:       "snapshot not ready",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonSnapshotNotReady)},
+			want:       RestoreOutcomeFailed,
+		},
+		{
+			name:       "ended by workload",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonEndedByWorkload)},
+			want:       RestoreOutcomeFailed,
+		},
+		{
+			name:       "claimed by workload",
+			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, RestoreReasonClaimedByWorkload)},
+			want:       RestoreOutcomeFailed,
+		},
+		{
 			name:       "unrecognized terminal reason",
 			conditions: []corev1.PodCondition{restored(corev1.ConditionFalse, "FutureTerminalReason")},
 			want:       RestoreOutcomeUnknown,

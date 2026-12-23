@@ -549,7 +549,10 @@ func TestBuildShapesSnapshotMappingsIdempotently(t *testing.T) {
 		if got := restoreEnvValue(container.Env, SnapshotControlDirEnv); got != SnapshotControlMountPath {
 			t.Fatalf("container %q %s = %q", name, SnapshotControlDirEnv, got)
 		}
-		if !reflect.DeepEqual(container.StartupProbe, canonicalRestoreStartupProbe(restoreStartupFailureThreshold)) {
+		// The agent writes the result of this restore on the control volume.
+		wantProbe := canonicalRestoreStartupProbe(restoreStartupFailureThreshold)
+		wantProbe.Exec.Command = []string{"cat", "/snapshot-control/restore-complete"}
+		if !reflect.DeepEqual(container.StartupProbe, wantProbe) {
 			t.Fatalf("container %q startup gate = %#v", name, container.StartupProbe)
 		}
 		if !reflect.DeepEqual(container.Args, before.Spec.Containers[i].Args) {

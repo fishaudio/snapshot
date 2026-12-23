@@ -39,6 +39,16 @@ func (r Request) destinations() []string {
 	return names
 }
 
+// resultsDir is the directory that RestoreCompleteFile and RestoreFailedFile
+// are in, as the destination containers see it. A restore from SnapshotMappings
+// has them on the control volume.
+func (r Request) resultsDir() string {
+	if len(r.SnapshotMappings) != 0 {
+		return SnapshotControlMountPath
+	}
+	return StatusDirPath
+}
+
 // Options controls optional restore Pod shaping. Its zero value applies only
 // the mechanics required by Snapshot's minimum restore protocol.
 type Options struct {
@@ -52,6 +62,10 @@ type Options struct {
 	// workload owners opt in when Kubernetes must withhold readiness and
 	// liveness until restore completes.
 	EnableStartupGate bool
+
+	// resultsDir is Request.resultsDir, where the startup gate looks for
+	// RestoreCompleteFile. Empty means StatusDirPath.
+	resultsDir string
 }
 
 // Build returns a restore-shaped deep copy of pod. The caller's Pod
@@ -68,6 +82,7 @@ func Build(pod *corev1.Pod, request Request, options Options) (*corev1.Pod, erro
 	if err != nil {
 		return nil, err
 	}
+	options.resultsDir = request.resultsDir()
 	result := pod.DeepCopy()
 	if err := ensureRestoreAnnotations(result, request); err != nil {
 		return nil, err
@@ -101,7 +116,7 @@ func validateMinimumRestorePod(pod *corev1.Pod, request Request) error {
 	if err := validateRestoreAnnotations(pod.Annotations, request); err != nil {
 		return err
 	}
-	return validateRestoreDestinations(&pod.Spec, request.destinations())
+	return validateRestoreDestinations(&pod.Spec, request.destinations(), request.resultsDir())
 }
 
 func validateCanonicalRestorePod(pod *corev1.Pod, request Request, options Options) error {
@@ -125,8 +140,8 @@ func destinationsOf(mappings []ContainerMapping) []string {
 
 // validateRestoreDestinations checks the minimum protocol on the Pod's side:
 // the control volume, and the control mount, environment and probes of each
-// destination container.
-func validateRestoreDestinations(spec *corev1.PodSpec, destinations []string) error {
+// destination container. resultsDir is Request.resultsDir.
+func validateRestoreDestinations(spec *corev1.PodSpec, destinations []string, resultsDir string) error {
 	if err := validateControlVolume(spec); err != nil {
 		return err
 	}
@@ -140,6 +155,10 @@ func validateRestoreDestinations(spec *corev1.PodSpec, destinations []string) er
 		}
 		if err := validateControlEnvironment(container); err != nil {
 			return err
+		}
+		if resultsDir == SnapshotControlMountPath {
+			// The agent still writes restore-complete there for this Pod.
+			continue
 		}
 		if err := validateNoLegacyRestoreProbe(container); err != nil {
 			return err
@@ -157,7 +176,7 @@ func validateCanonicalDestinations(
 	for _, name := range destinations {
 		container := findContainer(spec, name)
 		if options.EnableStartupGate {
-			if err := validateCanonicalRestoreStartupProbe(container, startupFailureThreshold); err != nil {
+			if err := validateCanonicalRestoreStartupProbe(container, options.resultsDir, startupFailureThreshold); err != nil {
 				return err
 			}
 		}
@@ -381,7 +400,7 @@ func ensureRestorePodSpec(
 			return err
 		}
 		if options.EnableStartupGate {
-			ensureRestoreStartupProbe(container, startupFailureThreshold)
+			container.StartupProbe = restoreStartupProbe(options.resultsDir, startupFailureThreshold)
 		}
 	}
 	return nil
@@ -567,10 +586,6 @@ func hasValidControlEnv(container *corev1.Container, name string) (bool, error) 
 	return found, nil
 }
 
-func ensureRestoreStartupProbe(container *corev1.Container, failureThreshold int32) {
-	container.StartupProbe = canonicalRestoreStartupProbe(failureThreshold)
-}
-
 // canonicalRestoreStartupProbe returns the restore-completion gate: one check
 // a second, failing the container after failureThreshold misses.
 func canonicalRestoreStartupProbe(failureThreshold int32) *corev1.Probe {
@@ -585,8 +600,20 @@ func canonicalRestoreStartupProbe(failureThreshold int32) *corev1.Probe {
 	}
 }
 
-func validateCanonicalRestoreStartupProbe(container *corev1.Container, failureThreshold int32) error {
-	if !reflect.DeepEqual(container.StartupProbe, canonicalRestoreStartupProbe(failureThreshold)) {
+// restoreStartupProbe is canonicalRestoreStartupProbe with RestoreCompleteFile
+// in resultsDir. Empty means StatusDirPath.
+func restoreStartupProbe(resultsDir string, failureThreshold int32) *corev1.Probe {
+	probe := canonicalRestoreStartupProbe(failureThreshold)
+	if resultsDir != "" {
+		probe.Exec.Command = []string{"cat", path.Join(resultsDir, RestoreCompleteFile)}
+	}
+	return probe
+}
+
+func validateCanonicalRestoreStartupProbe(
+	container *corev1.Container, resultsDir string, failureThreshold int32,
+) error {
+	if !reflect.DeepEqual(container.StartupProbe, restoreStartupProbe(resultsDir, failureThreshold)) {
 		return fmt.Errorf("container %q has a conflicting restore startup gate", container.Name)
 	}
 	return nil
