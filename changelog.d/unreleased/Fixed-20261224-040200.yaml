@@ -1,0 +1,10 @@
+kind: Fixed
+body: |-
+  A capture no longer fails with `Can't link remap to /dev/shm/sem.…: File
+  exists` when another container of the same Pod, sharing its `/dev/shm`, was
+  captured before it or at the same time and both hold a POSIX named semaphore.
+  The agent image's CRIU now gives the hard link that it keeps to such a file
+  another name when the first one is taken. Restores are unchanged: snapshots
+  taken before the upgrade restore as before, and snapshots taken after it also
+  restore with an older agent.
+time: 2026-12-24T04:02:00Z
