@@ -136,6 +136,7 @@ payload checksums.
 | `operator.nodeSelector` | `{}` | Node selector for the operator pod. |
 | `operator.affinity` | `{}` | Affinity rules for the operator pod. |
 | `operator.tolerations` | `[]` | Tolerations for the operator pod. |
+| `operator.priorityClassName` | `""` | PriorityClass for the operator pod, such as `system-cluster-critical`; `""` omits it. |
 | `operator.serviceAccount.annotations` | `{}` | Annotations for the operator's service account, for example to bind a workload identity. Applied only with `rbac.create: true`, and a change does not restart the operator; see [Use Workload Identity for S3](../operate/configure-storage.md#use-workload-identity-for-s3). |
 
 ## Agent DaemonSet and Access
@@ -149,6 +150,7 @@ payload checksums.
 | `daemonset.tolerations` | `nvidia.com/gpu` and `dedicated` | Node tolerations for the agent and coordinator. The chart also gives both a toleration for all taints. |
 | `daemonset.affinity` | `{}` | The agent and coordinator share node affinity, including the supported architectures (amd64 and arm64) in each non-empty required term. Pod affinity and anti-affinity rules apply to the agent. To select only agent Pods, match `app.kubernetes.io/component: snapshot-agent`. Empty and null node selector terms match no nodes. |
 | `daemonset.runtimeClassName`   | `nvidia`                                | RuntimeClass for the agent pod; `""` omits it, for nodes where the NVIDIA runtime is containerd's default.                                |
+| `daemonset.priorityClassName` | `""` | PriorityClass for the agent pods, such as `system-node-critical`; `""` omits it. |
 | `daemonset.imagePullSecrets`   | `[]`                                    | Pull secrets for the image the agent and coordinator share. |
 | `seccomp.deploy`               | `true`                                  | Install the block-iouring seccomp profile (required for CRIU; on RHCOS 9.6+, set `false` and `seccomp.applyToSourcePods=false`).          |
 | `seccomp.applyToSourcePods`    | `true`                                  | Set the block-iouring seccomp profile on SnapshotJob source Pods; `false` sets none and keeps any profile the `podTemplate` sets itself. On OpenShift, see [Install on OpenShift](../get-started/installation.md#install-on-openshift). |

@@ -1,0 +1,37 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+suite: snapshot priorityClassName
+templates:
+  - templates/daemonset.yaml
+  - templates/operator-deployment.yaml
+tests:
+  - it: omits priorityClassName by default on the DaemonSet
+    template: templates/daemonset.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.priorityClassName
+
+  - it: renders priorityClassName on the DaemonSet when set
+    template: templates/daemonset.yaml
+    set:
+      daemonset.priorityClassName: system-node-critical
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-node-critical
+
+  - it: omits priorityClassName by default on the operator Deployment
+    template: templates/operator-deployment.yaml
+    asserts:
+      - notExists:
+          path: spec.template.spec.priorityClassName
+
+  - it: renders priorityClassName on the operator Deployment when set
+    template: templates/operator-deployment.yaml
+    set:
+      operator.priorityClassName: system-cluster-critical
+    asserts:
+      - equal:
+          path: spec.template.spec.priorityClassName
+          value: system-cluster-critical
