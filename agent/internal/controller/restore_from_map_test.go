@@ -4,6 +4,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"os"
@@ -614,15 +615,17 @@ func TestReconcileRestoreFromMapReportsAllDestinationsFailed(t *testing.T) {
 		"prefill: prefill restore failed; decode: decode restore failed")
 }
 
-// containerPIDRuntime resolves each container ID to its own PID.
+// containerPIDRuntime resolves each container ID to its own PID. spec, when
+// set, is the runtime spec of every container.
 type containerPIDRuntime struct {
 	*fakeRuntime
 	pids map[string]int
+	spec *specs.Spec
 }
 
 func (r *containerPIDRuntime) ResolveContainer(_ context.Context, id string) (int, *specs.Spec, error) {
 	if pid, ok := r.pids[id]; ok {
-		return pid, &specs.Spec{}, nil
+		return pid, cmp.Or(r.spec, &specs.Spec{}), nil
 	}
 	return 0, nil, errors.New("unknown container")
 }

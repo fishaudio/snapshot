@@ -33,9 +33,12 @@ type ColdStartEntry struct {
 	// ContainerID is the container that was held. A container that kubelet
 	// starts again has another ID, so it is not mistaken for this one.
 	ContainerID string `json:"containerID"`
-	// Refused is set for a destination the compatibility check refused. Its
-	// restore proxy keeps running when the cold start does not happen.
+	// Refused is set for a destination the compatibility check, or the
+	// comparison of its inputs, refused. Its restore proxy keeps running when
+	// the cold start does not happen.
 	Refused bool `json:"refused,omitempty"`
+	// InputsChanged is set when the comparison of its inputs refused it.
+	InputsChanged bool `json:"inputsChanged,omitempty"`
 	// PodUID is the Pod the entry was written for, so an entry copied to
 	// another Pod is not mistaken for that Pod's own.
 	PodUID ktypes.UID `json:"podUID"`

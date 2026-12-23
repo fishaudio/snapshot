@@ -195,6 +195,7 @@ def test_record_cpu_feature_reports_a_checkpoint_that_recorded_none(monkeypatch)
         "cpu_features",
         "published_cpu_features",
         "memory",
+        "published_inputs",
         "gpu",
     ],
 )
@@ -220,7 +221,11 @@ def test_environment_check_preserves_assertions_with_optional_image_id(
     )
     gpu = {"uuid": "gpu-uuid", "name": "GPU model", "driver": "580.0"}
     manifest_pod = {"image": "repo:tag", "memoryLimit": "4Gi"}
-    published_pod = {"image": "repo:tag", "memory": "4Gi"}
+    published_pod = {
+        "image": "repo:tag",
+        "memory": "4Gi",
+        "recordedInputs": ["Env", "Args"],
+    }
     if image_id:
         manifest_pod["imageId"] = image_id
         published_pod["imageDigest"] = image_id
@@ -272,6 +277,8 @@ def test_environment_check_preserves_assertions_with_optional_image_id(
         published_pod["imageDigest"] = "sha256:" + "b" * 64
     elif defect == "kernel":
         manifest["host"]["kernelVersion"] = "wrong-kernel"
+    elif defect == "published_inputs":
+        published_pod["recordedInputs"].remove("Args")
     elif defect == "cpu_features":
         manifest["host"]["cpuFeatures"].remove("avx2")
     elif defect == "published_cpu_features":

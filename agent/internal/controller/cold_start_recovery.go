@@ -184,15 +184,19 @@ func (w *NodeController) verdictFromColdStartRecord(pod *corev1.Pod) restoreVerd
 		return verdict
 	}
 	var coldStarted []string
-	allRefused := len(status) != 0
+	allRefused, allInputsChanged := len(status) != 0, len(status) != 0
 	for _, destination := range slices.Sorted(maps.Keys(status)) {
 		entry := status[destination]
 		allRefused = allRefused && entry.Refused
+		allInputsChanged = allInputsChanged && entry.InputsChanged
 		if entry.State != types.ColdStartEnded {
 			coldStarted = append(coldStarted, destination)
 		}
 	}
-	if allRefused {
+	switch {
+	case allInputsChanged:
+		verdict.reason = podcontract.RestoreReasonInputsChanged
+	case allRefused:
 		verdict.reason = podcontract.RestoreReasonIncompatible
 	}
 	verdict.message = "The agent restarted before it wrote the restore result."

@@ -219,8 +219,9 @@ type coldStartTask struct {
 	// containerID is the container that is held. It is the one to end the old way
 	// if the cold start cannot start, unless the destination was refused.
 	containerID string
-	// refused is true for a destination the compatibility check refused. It has
-	// not started a restore, so its container keeps running as it does today.
+	// refused is true for a destination the compatibility check, or the
+	// comparison of its inputs, refused. It has not started a restore, so its
+	// container keeps running as it does today.
 	refused bool
 	// restoreErr is why the restore failed. The old way of ending it reports it.
 	restoreErr error
@@ -273,10 +274,11 @@ func (w *NodeController) recordColdStarts(ctx context.Context, pod *corev1.Pod, 
 	for _, result := range results {
 		if result.coldStart.held() {
 			entries[result.destination] = types.ColdStartEntry{
-				State:       types.ColdStartHeld,
-				ContainerID: result.coldStart.containerID,
-				Refused:     result.coldStart.refused,
-				PodUID:      pod.UID,
+				State:         types.ColdStartHeld,
+				ContainerID:   result.coldStart.containerID,
+				Refused:       result.coldStart.refused,
+				InputsChanged: result.state == restoreResultInputsChanged,
+				PodUID:        pod.UID,
 			}
 		}
 	}

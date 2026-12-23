@@ -138,6 +138,23 @@ wait longer. When only some destinations ended this way, the condition is
 `RestorePartiallySucceeded` or `RestoreFailed`, and its message lists them with
 the others.
 
+## A Restore Ends with `RestoreInputsChanged`
+
+The restore Pod asked with `nvidia.com/restore-match-inputs` to be restored only
+into a container that was started with the snapshot's inputs. The message says
+why the agent refused:
+
+- Environment variables or arguments differ from the snapshot's. Usually a
+  Secret or ConfigMap changed after the checkpoint. Take a new snapshot.
+- The snapshot recorded no inputs: an older agent took it. Take a new snapshot.
+- The annotation cannot be read, or names an unknown input or a container that
+  is not a destination. Correct it in the Pod's template.
+- Arguments cannot be compared, because the restore proxy replaces them. Remove
+  `"args": true`.
+
+A new restore Pod is needed in each case. See
+[Restore Only with the Snapshot's Inputs](../reference/restore-pod-contract.md#restore-only-with-the-snapshots-inputs).
+
 ## A Restarted Container Exits with Code 112 and `Restored` Turns `False`
 
 A destination container started again after its restore ended, and the agent

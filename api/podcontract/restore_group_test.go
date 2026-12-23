@@ -255,6 +255,9 @@ func TestBuildGroupTargetRefusesWithoutMutating(t *testing.T) {
 		{"claimed", func(p *corev1.Pod, _ *GroupTargetRequest) {
 			p.Annotations = map[string]string{RestoreGroupUIDAnnotation: "uid"}
 		}},
+		{"asks to match its inputs", func(p *corev1.Pod, _ *GroupTargetRequest) {
+			p.Annotations = map[string]string{RestoreMatchInputsAnnotation: `{"server":{"env":["A"]}}`}
+		}},
 		{"unknown destination", func(_ *corev1.Pod, r *GroupTargetRequest) { r.DestinationContainer = "missing" }},
 		{"invalid destination", func(_ *corev1.Pod, r *GroupTargetRequest) { r.DestinationContainer = "Server" }},
 		{"invalid source", func(_ *corev1.Pod, r *GroupTargetRequest) { r.SourceContainer = "Main" }},
@@ -321,6 +324,9 @@ func TestValidateGroupTargetRejectsInvalidPod(t *testing.T) {
 		{"short probe", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe.FailureThreshold-- }},
 		{"wrong probe interval", func(p *corev1.Pod) { p.Spec.Containers[0].StartupProbe.PeriodSeconds = 2 }},
 		{"no destination", func(p *corev1.Pod) { p.Spec.Containers = nil }},
+		{"asks to match its inputs", func(p *corev1.Pod) {
+			p.Annotations[RestoreMatchInputsAnnotation] = `{"server":{"env":["A"]}}`
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pod := builtGroupTarget(t)

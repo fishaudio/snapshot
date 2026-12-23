@@ -142,7 +142,7 @@ func BuildGroupTarget(pod *corev1.Pod, request GroupTargetRequest, options Optio
 	if pod == nil {
 		return nil, fmt.Errorf("restore pod is nil")
 	}
-	for _, key := range []string{RestoreFromAnnotation, RestoreGroupUIDAnnotation} {
+	for _, key := range []string{RestoreFromAnnotation, RestoreGroupUIDAnnotation, RestoreMatchInputsAnnotation} {
 		if _, found := pod.Annotations[key]; found {
 			return nil, fmt.Errorf("a group restore Pod must not carry %s when it is created", key)
 		}
@@ -239,9 +239,16 @@ func ResolveGroupRestoreMapping(annotations map[string]string, capturedSource st
 // ValidateGroupTarget checks the mapping, control volume, mount, environment,
 // and group restore startup probe on the destination. The caller supplies the
 // resolved mapping. It performs no API read and never mutates the Pod.
+//
+// A group restore does not compare inputs, so a Pod that asks for it with
+// RestoreMatchInputsAnnotation is refused rather than restored unchecked.
 func ValidateGroupTarget(pod *corev1.Pod, mapping ContainerMapping) error {
 	if pod == nil {
 		return fmt.Errorf("restore pod is nil")
+	}
+	if _, found := pod.Annotations[RestoreMatchInputsAnnotation]; found {
+		return fmt.Errorf("a group restore Pod must not carry %s: a group restore does not compare inputs",
+			RestoreMatchInputsAnnotation)
 	}
 	if err := validateContainerMappingNames(mapping); err != nil {
 		return err

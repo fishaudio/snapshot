@@ -9,6 +9,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 
+	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/api/compat"
 	"github.com/ai-dynamo/snapshot/api/podcontract"
 )
@@ -29,6 +30,22 @@ func preflightRefusalOf(err error) *preflightRefusalError {
 	var refusal *preflightRefusalError
 	if errors.As(err, &refusal) {
 		return refusal
+	}
+	return nil
+}
+
+// refusalOf returns the refusal err carries: this node cannot run the
+// checkpoint, or the destination container was not shown to be started with
+// the snapshot's inputs. Either way the restore touched nothing. It returns
+// nil for any other error.
+func refusalOf(err error) error {
+	var incompatible *compat.IncompatibleError
+	if errors.As(err, &incompatible) {
+		return incompatible
+	}
+	var inputsChanged *executor.RestoreInputsError
+	if errors.As(err, &inputsChanged) {
+		return inputsChanged
 	}
 	return nil
 }
@@ -57,6 +74,17 @@ func (w *NodeController) refuseRestore(ctx context.Context, pod *corev1.Pod, inc
 // operator greps.
 func refusalMessage(reasons string) string {
 	return "Refused restore; this node cannot run the checkpoint: " + reasons
+}
+
+// inputsRefusalLogMessage is what the agent logs when it refuses a restore
+// whose destination container was not started with the snapshot's inputs.
+const inputsRefusalLogMessage = "Refusing restore; the destination container was not started with the snapshot's inputs"
+
+// inputsRefusalMessage puts a sentence around the causes of an inputs
+// refusal, for the condition and the event. The causes name inputs, never
+// their values.
+func inputsRefusalMessage(causes string) string {
+	return "Refused restore; the destination container was not shown to be started with the snapshot's inputs: " + causes
 }
 
 // restoreRefused reports a pod whose restore the gates turned down, as opposed

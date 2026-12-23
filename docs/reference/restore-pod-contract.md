@@ -469,6 +469,63 @@ other restores, when no destination was restored:
 | `RestoreClaimedByWorkload` | Every destination's own command claimed its container first. |
 | `RestoreEndedByWorkload` | Every destination's own command had written `restore-failed` before the agent began. |
 
+## Restore Only with the Snapshot's Inputs
+
+Kubernetes resolves environment variables from Secrets and ConfigMaps, and
+expands `$(VAR)` in arguments, when a container starts. A restored process keeps
+the values of the checkpointed container, so after a Secret changed it still
+holds the old one. In a Pod with `nvidia.com/restore-from` the workload can
+[read the new values itself](workload-contract.md#refreshing-the-environment).
+Any restore Pod can ask to be restored only into a container that was started
+with the same values:
+
+```yaml
+metadata:
+  annotations:
+    nvidia.com/restore-from-map: main=worker-snapshot
+    nvidia.com/restore-match-inputs: '{"main": {"env": ["DB_PASSWORD", "API_URL"], "args": true}}'
+```
+
+The value is a JSON object keyed by destination container. Each entry names at
+least one input:
+
+- `env`: environment variables whose values must equal the snapshot's. One the
+  checkpointed container did not have must be absent too. List only variables
+  that are the same in every Pod that restores the snapshot, so not the Pod's
+  name or IP, `HOSTNAME`, or anything from the downward API. Write names only,
+  never a value.
+- `args`: `true` also compares the arguments, after Kubernetes expanded them.
+  The restore proxy replaces a container's arguments, so this works only for
+  Pods with `nvidia.com/restore-from-map` and on
+  [nodes without the restore proxy](#nodes-without-the-restore-proxy).
+
+The agent compares them before it changes the container or its GPUs, also when
+it restores a container again. It refuses the restore with the reason
+`RestoreInputsChanged` when an input differs, when the snapshot recorded none
+because an older agent took it, when it cannot read the annotation in full, or
+when the annotation names a container that is not a destination. The message
+names the inputs, never their values. `nvidia.com/snapshot-skip-compat-check`
+does not skip this check.
+
+A refusal ends the containers of a Pod with `nvidia.com/restore-from-map`, and
+they start without a restore, with their current values. Other Pods keep
+their containers, as after a restore the node cannot run. A container whose own
+inputs differ then [cold starts](#cold-start) if the Pod asks for it.
+
+- A node agent older than this check ignores the annotation. Upgrade the agents
+  first.
+- Files from Secret and ConfigMap volumes are not compared. Kubernetes mounts
+  their current content, while the restored process may hold what it read
+  before the checkpoint.
+- A [group restore](#group-restore-targets) does not compare inputs, so a group
+  restore Pod with the annotation is refused.
+
+For this check, each checkpoint records a salted SHA-256 digest of every
+environment variable of the container and of its arguments, in the snapshot's
+own files. The values themselves are already there, in the memory of the
+process. The `PodSnapshotContent` lists which inputs were recorded in
+[`status.source.pod.recordedInputs`](api.md#podsnapshotcontent).
+
 ## Nodes Without the Restore Proxy
 
 On a node whose container runtime has no NRI, or NRI older than v0.10

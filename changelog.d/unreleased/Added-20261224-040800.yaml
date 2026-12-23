@@ -1,0 +1,14 @@
+kind: Added
+body: |-
+  **A restore Pod can ask to be restored only with the snapshot's inputs.** The
+  `nvidia.com/restore-match-inputs` annotation names, per destination container,
+  environment variables and arguments that must equal those of the checkpointed
+  container, such as a password from a Secret that may have changed since. When
+  they differ, or cannot be compared, the restore is refused with the reason
+  `RestoreInputsChanged`. Checkpoints now record salted digests of these inputs,
+  and `PodSnapshotContent` lists what was recorded in
+  `status.source.pod.recordedInputs`. The CRD changes: apply the new CRDs, and
+  upgrade the node agents before you create such Pods, because older agents ignore
+  the annotation. See
+  [Restore Only with the Snapshot's Inputs](docs/reference/restore-pod-contract.md#restore-only-with-the-snapshots-inputs).
+time: 2026-12-24T04:08:00Z
