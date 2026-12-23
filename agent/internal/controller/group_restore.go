@@ -769,6 +769,7 @@ func (w *groupRestorer) runGroupRestore(ctx context.Context, target destination,
 		PageBrokerControlSocketPath: w.config.PageBroker.ControlSocketPath,
 		PageBrokerRestoreMode:       artifact.RestoreMode,
 		PublishedArtifact:           artifact.PublishedArtifact,
+		DecompressThreads:           w.config.CRIU.DecompressThreads,
 		Group:                       session,
 		RecordMemberStarted: func(ctx context.Context) error {
 			return w.recordMemberStarted(ctx, target, m, artifact.SnapshotName)

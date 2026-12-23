@@ -51,6 +51,24 @@
               "minimum": 0
             }
           }
+        },
+        "criu": {
+          "type": "object",
+          "properties": {
+            "compress": {
+              "type": "boolean"
+            },
+            "compressBlockBytes": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4294967295
+            },
+            "decompressThreads": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 1024
+            }
+          }
         }
       }
     },

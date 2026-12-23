@@ -367,6 +367,26 @@ restarts the agent pod on each node.
 | `forceIrmap`        | `true`                                 | Force resolving inotify/fsnotify watch names.                                            |
 | `autoDedup`         | `false`                                | Auto-deduplicate memory pages.                                                           |
 | `lazyPages`         | `false`                                | Lazy page migration (experimental).                                                      |
+| `compress`          | `false`                                | Store memory pages LZ4-compressed when a snapshot is taken; see [Memory Page Compression](#memory-page-compression). |
+| `compressBlockBytes` | `0`                                   | Compression block size in bytes; `0` keeps CRIU's default. Needs `compress`.             |
+| `decompressThreads` | `1`                                    | Restore workers for compressed and zero pages: `0` lets CRIU choose, `1` is serial.      |
 | `libDir`            | `/usr/local/lib/snapshot/criu-plugins` | CRIU plugin directory used by the chart.                                                 |
 | `allowUprobes`      | `true`                                 | Kernel/userspace probe compatibility.                                                    |
 | `skipInFlight`      | `true`                                 | Skip in-flight TCP connections.                                                          |
+
+### Memory Page Compression
+
+With `config.criu.compress`, CRIU stores memory in LZ4 blocks when a snapshot is
+taken, which costs CPU during the checkpoint. An all-zero block takes no space,
+and a block that does not compress, such as most model weights, is stored raw.
+A restore reads such a snapshot without any setting.
+
+With `config.criu.decompressThreads` other than `1`, a restore decodes
+compressed blocks and fills zero blocks on several workers, while raw blocks
+keep the single-threaded read path. The value on the restoring node applies,
+also to snapshots taken before it changed.
+
+Compression needs a CRIU built with LZ4, as in the agent image. The agent logs
+`criu_mem_compression` when it starts, and fails a checkpoint that asks for
+compression where it is `false`. A compressed snapshot restores only on an
+agent whose CRIU supports compression.

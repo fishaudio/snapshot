@@ -1,0 +1,10 @@
+kind: Added
+body: |-
+  `config.criu.compress` stores memory pages LZ4-compressed when a snapshot is
+  taken, and `config.criu.decompressThreads` restores compressed and all-zero
+  pages on several workers. Both are off by default. The agent image now builds
+  CRIU with LZ4; the agent reports support at startup and fails a checkpoint
+  that asks for compression without it. A compressed snapshot needs an agent
+  with this CRIU to restore. See
+  [Memory Page Compression](docs/reference/helm-values.md#memory-page-compression).
+time: 2026-12-24T04:03:00Z

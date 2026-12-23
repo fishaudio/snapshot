@@ -266,6 +266,8 @@ ARG CRIU_REF
 ARG BUILD_JOBS=4
 
 # CRIU records and applies SELinux labels only when pkg-config finds libselinux.
+# liblz4-dev gives CRIU memory page compression (config.criu.compress). CRIU
+# builds without it when it is missing, and then reports the feature missing.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     ca-certificates \
@@ -276,6 +278,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libnet1-dev \
     libnl-3-dev \
     libnl-route-3-dev \
+    liblz4-dev \
     libselinux1-dev \
     libprotobuf-dev \
     libprotobuf-c-dev \
@@ -333,6 +336,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libnet1 \
     libnl-3-200 \
     libnl-route-3-200 \
+    liblz4-1 \
     libselinux1 \
     libprotobuf32t64 \
     libprotobuf-c1 \
@@ -489,6 +493,15 @@ RUN set -eu; \
         exit 1; \
       fi; \
     done
+
+# Post-condition: the bundled CRIU links liblz4, and from the bundle. CRIU's
+# build only prints a note when it does not find the library, and the image then
+# works until a node is asked to take or restore a compressed snapshot.
+RUN LD_LIBRARY_PATH=/snapshot-binaries/lib ldd /snapshot-binaries/criu \
+      | grep -q '=> /snapshot-binaries/lib/liblz4\.so' || { \
+      echo "ERROR: the bundled CRIU was built without LZ4 (see liblz4-dev in criu-builder)" >&2; \
+      exit 1; \
+    }
 
 # Matched loader + glibc for the bundled tar, which runtime.restoreTarCmd
 # invokes as `<loader> --library-path ... tar`, where the loader is

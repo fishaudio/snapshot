@@ -57,6 +57,13 @@ func main() {
 	} else {
 		cfg.HostCPUFeatures = cpuFeatures
 	}
+	// CRIU compresses memory pages only when it was built with LZ4. Without
+	// it, a checkpoint that asks for compression is refused.
+	if supported, err := criu.MemCompressionSupported(cfg.CRIU.BinaryPath); err != nil {
+		agentLog.Error(err, "Failed to check CRIU for memory page compression; checkpoints that ask for it will fail")
+	} else {
+		cfg.CRIUMemCompression = supported
+	}
 	if err := criu.ExposeSELinuxForCheckpoint(agentLog); err != nil {
 		agentLog.Error(err, "Failed to make SELinux visible to CRIU; checkpoints taken here will not record SELinux labels")
 	}
@@ -93,6 +100,7 @@ func main() {
 		"node", cfg.NodeName,
 		"runtime", *runtimeType,
 		"criu_version", criuVersion,
+		"criu_mem_compression", cfg.CRIUMemCompression,
 	)
 
 	// The node controller handles both restore and capture paths.

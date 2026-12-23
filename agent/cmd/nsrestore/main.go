@@ -23,6 +23,7 @@ import (
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	"github.com/ai-dynamo/snapshot/agent/internal/logging"
 	"github.com/ai-dynamo/snapshot/agent/internal/nsmount"
+	"github.com/ai-dynamo/snapshot/agent/internal/types"
 )
 
 func main() {
@@ -49,6 +50,7 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	lsmProfile := flag.String("lsm-profile", "", "CRIU lsm_profile for the restored processes")
 	lsmMountContext := flag.String("lsm-mount-context", "", "CRIU lsm_mount_context for the mounts CRIU recreates")
 	targetPodIP := flag.String("target-pod-ip", "", "Restore pod IP for CRIU TCP socket remapping")
+	decompressThreads := flag.Int("decompress-threads", 1, "CRIU workers for compressed and zero pages; 0 lets CRIU choose")
 	var peerIPs criu.IPMap
 	flag.Var(&peerIPs, "peer-ips", "Capture-time to current IPs of the other members of the Pod's group, as old=new,...")
 	keepPlanFD := flag.Int("keep-plan-fd", -1, "Inherited file listing preserved cross-member TCP tuples and the number of local endpoints to register")
@@ -67,20 +69,24 @@ func run(restore func(context.Context, executor.RestoreOptions, logr.Logger) (*e
 	if *checkpointPath == "" {
 		fatal(log, nil, "--checkpoint-path is required")
 	}
+	if *decompressThreads < 0 || *decompressThreads > types.MaxDecompressThreads {
+		fatal(log, nil, fmt.Sprintf("--decompress-threads must be between 0 and %d", types.MaxDecompressThreads))
+	}
 
 	if err := useInjectedBundle(*bundleDir); err != nil {
 		fatal(log, err, "failed to point lookups at the injected bundle")
 	}
 
 	opts := executor.RestoreOptions{
-		CheckpointPath:  *checkpointPath,
-		CUDADeviceMap:   *cudaDeviceMap,
-		CgroupRoot:      *cgroupRoot,
-		LSMProfile:      *lsmProfile,
-		LSMMountContext: *lsmMountContext,
-		TargetPodIP:     *targetPodIP,
-		PeerIPs:         peerIPs,
-		BundleDir:       *bundleDir,
+		CheckpointPath:    *checkpointPath,
+		CUDADeviceMap:     *cudaDeviceMap,
+		CgroupRoot:        *cgroupRoot,
+		LSMProfile:        *lsmProfile,
+		LSMMountContext:   *lsmMountContext,
+		TargetPodIP:       *targetPodIP,
+		PeerIPs:           peerIPs,
+		BundleDir:         *bundleDir,
+		DecompressThreads: *decompressThreads,
 	}
 
 	if *peerSyncFD >= 0 {

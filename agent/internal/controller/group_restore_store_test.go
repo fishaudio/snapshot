@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 
 	"github.com/ai-dynamo/snapshot/agent/internal/executor"
 	snapshotruntime "github.com/ai-dynamo/snapshot/agent/internal/runtime"
@@ -115,11 +116,13 @@ func TestGroupRestoreSkipsStoreWhenItDoesNotNeedTheArtifact(t *testing.T) {
 				cache := t.TempDir()
 				writeNodeCacheCopy(t, cache, string(content.UID), string(content.UID))
 				h.controller.groupRestore.artifacts.nodeCacheBasePath = cache
+				h.controller.groupRestore.config.CRIU.DecompressThreads = ptr.To(4)
 				h.reconcile(pod)
 				assert.Equal(t, cache, got.BasePath)
 				assert.Equal(t, string(content.UID), got.ContentUID)
 				assert.Equal(t, restoreModeDirect, got.PageBrokerRestoreMode)
 				assert.Nil(t, got.PublishedArtifact)
+				assert.Equal(t, ptr.To(4), got.DecompressThreads)
 			}
 			assert.Zero(t, lookups)
 		})

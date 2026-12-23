@@ -89,8 +89,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential pkg-config libbsd-dev libcap-dev libnet1-dev \
-            libnl-3-dev libnl-route-3-dev libselinux1-dev libprotobuf-dev \
-            libprotobuf-c-dev protobuf-c-compiler protobuf-compiler python3 \
+            libnl-3-dev libnl-route-3-dev liblz4-dev libselinux1-dev \
+            libprotobuf-dev libprotobuf-c-dev protobuf-c-compiler protobuf-compiler python3 \
             python3-protobuf libgnutls28-dev libnftables-dev uuid-dev shellcheck
 
       - name: Shellcheck the test

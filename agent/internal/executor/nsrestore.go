@@ -47,6 +47,8 @@ type RestoreOptions struct {
 	PeerSync *os.File
 	// BundleDir is the path where the agent's binary bundle is mounted inside this namespace.
 	BundleDir string
+	// DecompressThreads is the restoring agent's config.criu.decompressThreads.
+	DecompressThreads int
 	// Relay, for a member of a pod group, runs the cuInterpose coordinator as
 	// its Pod's relay in the group.
 	Relay *cuda.CuInterposeRelay
@@ -159,6 +161,7 @@ func RestoreInNamespace(ctx context.Context, opts RestoreOptions, log logr.Logge
 	if err != nil {
 		return nil, failStep(StepPrepareCRIURestore, err)
 	}
+	criu.SetDecompressThreads(criuOpts, opts.DecompressThreads)
 
 	executeTimings, restoredPID, cleanupErr, err := executeRestore(ctx, criuOpts, m, opts, cudaJobFile, log)
 	if err != nil {
